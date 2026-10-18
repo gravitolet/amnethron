@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef Q_MOC_RUN
-#include <core/server/gen/libcore.pb.h>
+#include <core/gen/libcore.pb.h>
 #endif
 #include <QString>
 
@@ -38,7 +38,7 @@ namespace API {
 
         QString SetSystemDNS(bool *rpcOK, bool clear) const;
 
-        [[nodiscard]] libcore::ListConnectionsResp ListConnections() const;
+        [[nodiscard]] libcore::QueryConnectionsResp QueryConnections() const;
 
         QString CheckConfig(bool *rpcOK, const QString& config) const;
 

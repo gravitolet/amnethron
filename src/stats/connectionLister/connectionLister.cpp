@@ -1,5 +1,5 @@
 #include <QThread>
-#include <core/server/gen/libcore.pb.h>
+#include <core/gen/libcore.pb.h>
 #include <include/api/RPC.h>
 #include "include/ui/mainwindow_interface.h"
 #include <include/stats/connections/connectionLister.hpp>
@@ -40,13 +40,13 @@ namespace Stats
 
     void ConnectionLister::update()
     {
-        libcore::ListConnectionsResp resp = API::defaultClient->ListConnections();
+        libcore::QueryConnectionsResp resp = API::defaultClient->QueryConnections();
 
         QMap<QString, ConnectionMetadata> toUpdate;
         QMap<QString, ConnectionMetadata> toAdd;
         QSet<QString> newState;
         QList<ConnectionMetadata> sorted;
-        auto conns = resp.connections;
+        auto conns = resp.active;
         for (auto conn : conns)
         {
             auto c = ConnectionMetadata();

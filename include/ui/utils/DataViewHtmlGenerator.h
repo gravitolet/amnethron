@@ -3,7 +3,7 @@
 #include <QString>
 #include "include/global/HTTPRequestHelper.hpp"
 #ifndef Q_MOC_RUN
-#include <core/server/gen/libcore.pb.h>
+#include <core/gen/libcore.pb.h>
 #endif
 
 class DataViewHtmlGenerator {
