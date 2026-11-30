@@ -38,6 +38,10 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 function Invoke-Native {
     param([string]$Exe, [string[]]$Arguments)
+    # Go prints progress ("go: downloading ...") to stderr. When the caller redirects
+    # this script's streams (*>&1), Windows PowerShell 5.1 turns those lines into
+    # error records and 'Stop' aborts the build, so judge by the exit code only.
+    $ErrorActionPreference = 'Continue'
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
 }
@@ -52,8 +56,8 @@ try {
 Push-Location $CoreDir
 try {
     Invoke-Native $GoExe @('mod', 'download', $CronetLib)
-    $cronetDir = (& $GoExe list -m -f '{{.Dir}}' $CronetLib).Trim()
-    $singBoxVersion = (& $GoExe list -m -f '{{.Version}}' 'github.com/sagernet/sing-box').Trim()
+    $cronetDir = (Invoke-Native $GoExe @('list', '-m', '-f', '{{.Dir}}', $CronetLib)).Trim()
+    $singBoxVersion = (Invoke-Native $GoExe @('list', '-m', '-f', '{{.Version}}', 'github.com/sagernet/sing-box')).Trim()
     $ldflags = "-w -s -X 'github.com/sagernet/sing-box/constant.Version=$singBoxVersion' -X 'internal/godebug.defaultGODEBUG=multipathtcp=0' -checklinkname=0"
     $exe = Join-Path $OutDir 'ThroneCore.exe'
     Invoke-Native $GoExe @('build', '-o', $exe, '-trimpath', '-ldflags', $ldflags, '-tags', $Tags)
