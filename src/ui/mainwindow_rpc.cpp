@@ -26,6 +26,20 @@
 
 using namespace API;
 
+namespace {
+    // Traffic watchdog probes: a bulk download must complete with at least minBytes.
+    // A block that cuts the connection after ~16 KB lets tiny replies through but stalls these.
+    struct TrafficProbeTarget {
+        const char *url;
+        qint64 minBytes;
+    };
+    constexpr TrafficProbeTarget kTrafficProbeTargets[] = {
+        {"https://speed.cloudflare.com/__down?bytes=131072", 131072},
+        {"https://www.google.com/", 32768}, // page size is not fixed, hence the lower bar
+    };
+    constexpr int kTrafficProbeTimeoutMs = 8000;
+}
+
 void MainWindow::setup_rpc(QLocalSocket *socket) {
     // The Client is long-lived and never recreated; on core restart we only
     // swap the underlying connection so worker threads holding `defaultClient`
@@ -527,7 +541,10 @@ void MainWindow::querySpeedtest(const QMap<QString, int>& tag2entID, bool testCu
         return;
     }
     if (!testCurrent && !tag2entID.empty()) {
-        entID = tag2entID.count(QString::fromStdString(res.result.value().outbound_tag.value())) == 0 ? -1 : tag2entID[QString::fromStdString(res.result.value().outbound_tag.value())];
+        // A result of some other test (e.g. the traffic watchdog probe) is not ours: skip it silently.
+        const auto tagIt = tag2entID.constFind(QString::fromStdString(res.result.value().outbound_tag.value()));
+        if (tagIt == tag2entID.constEnd()) return;
+        entID = tagIt.value();
     }
     auto profile = testCurrent ? running : Configs::dataManager->profilesRepo->GetProfile(entID);
     if (profile == nullptr)
@@ -663,7 +680,9 @@ void MainWindow::runSpeedTest(const QString& config, const QString& xrayConfig, 
         if (res.error.value().empty()) {
             ent->dl_speed = QString::fromStdString(res.dl_speed.value());
             ent->ul_speed = QString::fromStdString(res.ul_speed.value());
-            if (ent->latency <= 0 && res.latency.value() > 0) ent->latency = res.latency.value();
+            // A successful test lifts a failed-latency mark too, so the server is a candidate again.
+            if (ent->latency <= 0) ent->latency = std::max<int>(res.latency.value(), 0);
+            ent->is_broken = false;
             if (!res.server_country.value().empty()) ent->test_country = CountryNameToCode(QString::fromStdString(res.server_country.value()));
         } else {
             ent->dl_speed = "N/A";
@@ -751,7 +770,9 @@ std::shared_ptr<Configs::Profile> MainWindow::selectAutoSwitchCandidate(const st
     const auto groupProfileIds = group->AutoSwitchProfiles();
     struct RankedProfile {
         std::shared_ptr<Configs::Profile> profile;
+        int tier;
         long double speedProduct;
+        int latency;
         int groupIndex;
     };
 
@@ -763,18 +784,30 @@ std::shared_ptr<Configs::Profile> MainWindow::selectAutoSwitchCandidate(const st
         if (profile == nullptr || profile->outbound == nullptr || profile->outbound->invalid) continue;
         if (profile->type == "direct") continue;
         if (profile->is_broken) continue;
+        // A failed latency test (latency < 0) is never a candidate.
+        if (profile->latency < 0) continue;
         const long double speedProduct = profileSpeedProduct(profile);
-        if (speedProduct <= 0) continue;
-        candidates.append({profile, speedProduct, groupIndex});
+        int tier;
+        if (speedProduct > 0) tier = 1;
+        else if (profile->latency > 0) tier = 2;
+        else tier = 3;
+        candidates.append({profile, tier, speedProduct, profile->latency, groupIndex});
     }
     if (candidates.isEmpty()) return nullptr;
 
-    // Always retry selected Auto profiles by download*upload. Invalid, unavailable,
-    // unmeasured, zero and negative results are deliberately not fallback candidates.
+    // Tier 1: measured speed, by download*upload descending. Tier 2: no speed but a
+    // successful latency test, by latency ascending. Tier 3: not tested yet, in group order.
+    // Ties inside a tier fall back to the group index, then the profile id.
     std::sort(candidates.begin(), candidates.end(),
               [](const RankedProfile& a, const RankedProfile& b) {
-                  if (a.speedProduct != b.speedProduct) {
+                  if (a.tier != b.tier) {
+                      return a.tier < b.tier;
+                  }
+                  if (a.tier == 1 && a.speedProduct != b.speedProduct) {
                       return a.speedProduct > b.speedProduct;
+                  }
+                  if (a.tier == 2 && a.latency != b.latency) {
+                      return a.latency < b.latency;
                   }
                   if (a.groupIndex != b.groupIndex) {
                       return a.groupIndex < b.groupIndex;
@@ -783,14 +816,6 @@ std::shared_ptr<Configs::Profile> MainWindow::selectAutoSwitchCandidate(const st
               });
 
     return candidates.first().profile;
-}
-
-void MainWindow::resetAutoSwitchSpeedMeasurement(const std::shared_ptr<Configs::Profile>& ent) {
-    if (ent == nullptr) return;
-    ent->dl_speed = "0.00Kbps";
-    ent->ul_speed = "0.00Kbps";
-    Configs::dataManager->profilesRepo->Save(ent);
-    refreshProfileAfterTest(ent->id);
 }
 
 void MainWindow::autoSpeedTestAndSwitch() {
@@ -804,21 +829,13 @@ void MainWindow::autoSpeedTestAndSwitch() {
     if (group == nullptr || group->archive) return;
 
     // Periodic auto tests only need profiles that can actually participate in
-    // auto-switching. Manual group tests still use the full profile list.
-    auto profileIDs = group->AutoSwitchProfiles();
+    // auto-switching. Broken ones are included so a successful test can recover them.
+    // Manual group tests still use the full profile list.
+    const auto profileIDs = group->AutoSwitchProfiles();
     if (profileIDs.isEmpty()) return;
 
-    QList<int> validProfileIDs;
-    for (int id : profileIDs) {
-        auto prof = Configs::dataManager->profilesRepo->GetProfile(id);
-        if (prof != nullptr && !prof->is_broken) {
-            validProfileIDs.append(id);
-        }
-    }
-    if (validProfileIDs.isEmpty()) return;
-
     MW_show_log(tr("Auto speed test started for group: %1").arg(group->name));
-    speedtest_current_group(validProfileIDs, false, [this] { autoSwitchBySpeed(); }, true);
+    speedtest_current_group(profileIDs, false, [this] { autoSwitchBySpeed(); }, true);
 }
 
 void MainWindow::autoSwitchBySpeed() {
@@ -1037,7 +1054,6 @@ void MainWindow::profile_start(int _id) {
                     MW_show_log("<<<<<<<< " + tr("Failed to start profile %1").arg(currentEnt->outbound->DisplayTypeAndName()));
                     currentEnt->is_broken = true;
                     currentEnt->latency = -1;
-                    resetAutoSwitchSpeedMeasurement(currentEnt);
                     Configs::dataManager->profilesRepo->Save(currentEnt);
                     refreshProfileAfterTest(currentEnt->id);
                     currentEnt = selectAutoSwitchCandidate(group, triedIds);
@@ -1065,7 +1081,6 @@ void MainWindow::profile_start(int _id) {
                     .arg(currentEnt->outbound->DisplayTypeAndName(), healthError));
                 currentEnt->is_broken = true;
                 currentEnt->latency = -1;
-                resetAutoSwitchSpeedMeasurement(currentEnt);
                 Configs::dataManager->profilesRepo->Save(currentEnt);
                 refreshProfileAfterTest(currentEnt->id);
                 profile_stop(false, true, false);
@@ -1174,7 +1189,6 @@ void MainWindow::markProfileBrokenAndSwitch(const std::shared_ptr<Configs::Profi
 
     profile->is_broken = true;
     profile->latency = -1;
-    resetAutoSwitchSpeedMeasurement(profile);
     Configs::dataManager->profilesRepo->Save(profile);
     runOnUiThread([this, id = profile->id] {
         refreshProfileAfterTest(id);
@@ -1219,43 +1233,51 @@ void MainWindow::checkCurrentProfileTraffic() {
         return;
     }
 
+    // Deliberately not gated on speedtestRunning: a large group test runs for most of the
+    // interval and the watchdog must not go blind meanwhile. The core shares one progress
+    // slot, so the group test indicator may briefly show this probe; the group test's final
+    // results come from its own RPC reply.
     auto currentProfile = running;
     runOnNewThread([this, currentProfile]() {
-        const std::vector<std::string> testEndpoints = {
-            "http://www.google.com/generate_204",
-            "https://www.youtube.com/generate_204",
-            "http://cp.cloudflare.com/"
-        };
-
         bool anySuccess = false;
         QString lastError;
         int successfulLatency = 0;
 
-        for (const auto& url : testEndpoints) {
+        for (const auto& target : kTrafficProbeTargets) {
             if (running != currentProfile || Configs::dataManager->settingsRepo->prepare_exit) {
                 trafficWatchdogRunning.store(false);
                 return;
             }
 
-            libcore::TestReq req;
+            libcore::SpeedTestRequest req;
             req.test_current = true;
-            req.url = url;
-            req.test_timeout_ms = 4000;
+            req.use_default_outbound = true;
+            req.simple_download = true;
+            req.test_download = false;
+            req.test_upload = false;
+            req.only_country = false;
+            req.simple_download_addr = target.url;
+            req.timeout_ms = kTrafficProbeTimeoutMs;
 
             bool rpcOK = false;
-            auto result = defaultClient->Test(&rpcOK, req);
-            if (rpcOK && !result.results.empty()) {
-                const auto& res = result.results[0];
-                int latency = res.latency_ms.value();
-                if (res.error.value().empty() && latency > 0) {
-                    anySuccess = true;
-                    successfulLatency = latency;
-                    break;
-                } else {
-                    lastError = QString::fromStdString(res.error.value());
-                }
-            } else {
+            auto result = defaultClient->SpeedTest(&rpcOK, req);
+            if (!rpcOK || result.results.empty()) {
                 lastError = "RPC test failed";
+                continue;
+            }
+            const auto& res = result.results[0];
+            if (!res.error.value().empty()) {
+                lastError = QString::fromStdString(res.error.value());
+            } else if (res.cancelled.value()) {
+                lastError = "Traffic check cancelled";
+            } else if (res.dl_bytes.value() < target.minBytes) {
+                // A block that cuts the connection after a few KB passes headers but stalls the body.
+                lastError = QString("Transfer from %1 stalled at %2 of %3 bytes")
+                    .arg(QString::fromLatin1(target.url)).arg(res.dl_bytes.value()).arg(target.minBytes);
+            } else {
+                anySuccess = true;
+                successfulLatency = res.latency.value();
+                break;
             }
         }
 
@@ -1266,7 +1288,7 @@ void MainWindow::checkCurrentProfileTraffic() {
             }
             if (!anySuccess) {
                 trafficWatchdogFailures++;
-                const QString reason = lastError.isEmpty() ? "Foreign traffic check failed (Google/YouTube/Cloudflare unreachable)" : lastError;
+                const QString reason = lastError.isEmpty() ? "Foreign traffic check failed (Cloudflare/Google download did not complete)" : lastError;
                 if (trafficWatchdogFailures < kTrafficWatchdogFailLimit) {
                     MW_show_log("[Warn] " + tr("Traffic check failed for %1 (%2/%3): %4")
                         .arg(currentProfile->outbound->DisplayTypeAndName())

@@ -337,11 +337,9 @@ private:
 
     bool healthCheckCurrentProfile(const std::shared_ptr<Configs::Profile>& ent, QString& error, int& latency);
 
-    // Highest download*upload profile among selected Auto servers, excluding tried IDs.
+    // Best selected Auto server, excluding tried IDs: measured speed first, then lowest
+    // latency, then untested ones in group order. Servers with a failed test are skipped.
     std::shared_ptr<Configs::Profile> selectAutoSwitchCandidate(const std::shared_ptr<Configs::Group>& group, const QSet<int>& triedIds) const;
-
-    // Prevent a failed candidate from being selected again until its next speed test.
-    void resetAutoSwitchSpeedMeasurement(const std::shared_ptr<Configs::Profile>& ent);
 
     // Product of download and upload speeds from the last test; 0 if the result is unusable.
     long double profileSpeedProduct(const std::shared_ptr<Configs::Profile>& ent) const;

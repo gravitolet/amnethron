@@ -89,6 +89,7 @@
 #include <3rdparty/qv2ray/v2/proxy/QvProxyConfigurator.hpp>
 #include <include/global/HTTPRequestHelper.hpp>
 #include "include/global/DeviceDetailsHelper.hpp"
+#include "include/global/FileLogger.hpp"
 
 namespace
 {
@@ -3066,6 +3067,8 @@ void MainWindow::append_log(const QString &log) {
 }
 
 void MainWindow::log_process_loop() {
+    // Owned by this loop's thread only, so it needs no locking.
+    FileLogger fileLogger;
     while (true) {
         logMutex.lock();
         while (logQueue.isEmpty()) {
@@ -3075,6 +3078,8 @@ void MainWindow::log_process_loop() {
 
         QString batchToPrint;
         for (const auto& logLine : logLines) {
+            // The file keeps every line; the window filter below only affects the UI.
+            if (!logLine.trimmed().isEmpty()) fileLogger.append(logLine);
             if (should_print_log(logLine)) {
                 batchToPrint += logLine + "\n";
             }
