@@ -415,13 +415,11 @@ namespace API {
         }
     }
 
-    libcore::ListConnectionsResp Client::ListConnections() const
+    libcore::QueryConnectionsResp Client::QueryConnections() const
     {
         libcore::EmptyReq request;
-        libcore::ListConnectionsResp reply;
+        libcore::QueryConnectionsResp reply;
         std::vector<uint8_t> resp;
-        // ThroneCore from upstream 1.3.2 only knows "QueryConnections"; its
-        // reply field 1 ("active") is wire-compatible with ListConnectionsResp.
         auto status = channel->Call("QueryConnections", spb::pb::serialize<std::string>(request), resp);
 
         if (status == CALL_OK && tryDeserialize(resp, reply)) {

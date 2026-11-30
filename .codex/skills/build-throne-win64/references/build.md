@@ -27,3 +27,25 @@ Useful options:
 # Build, launch, auto-start a profile, and test proxy mode through 127.0.0.1:2080.
 & "D:\Projects\Git\AmneThron\.codex\skills\build-throne-win64\scripts\build-win64.ps1" -Run -StopExisting -StartProfileId 1 -ProxyTest
 ```
+
+## ThroneCore from source
+
+`core/` is upstream Throne's core taken verbatim from a release tag (currently
+`1.3.2`: sing-box 1.14.1 via throneproj forks, AmneziaWG v3 in the
+`throneproj/wireguard-go` replace). Keep it verbatim: to sync, run
+`git checkout <tag> -- core` and port only the C++ client changes that the new
+`core/gen/libcore.proto` requires (`cmake/myproto.cmake` generates the C++ side
+with spb from the same file).
+
+```powershell
+# Builds into %LOCALAPPDATA%\CodexBuild\ThroneCore-win64 with .tools\go, protoc and gobin.
+& "D:\Projects\Git\AmneThron\.codex\skills\build-throne-win64\scripts\build-core-win64.ps1"
+```
+
+The script copies `libcronet.dll` from the `cronet-go/lib/windows_amd64` module
+next to the exe (`with_purego` loads it at runtime). It never touches
+`deployment\windows-amd64`; replacing the staged `ThroneCore.exe` is a separate
+step that needs the owner's go-ahead and a smoke test. Upstream releases are
+built with the Go version in `.github/workflows/build.yml`; an older local Go
+that satisfies `core/go.mod` gives the same modules and tags, only `go version
+-m` differs.
