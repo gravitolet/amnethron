@@ -32,6 +32,10 @@ namespace Configs
     // Returns -1 for "N/A" and 0 for empty/unknown, matching the sort/selection callers.
     double bitrateToBps(const QString& str);
 
+    // A speed the core reported for a finished test, as stored on the profile:
+    // a negative value ("-0.01Kbps", the core's mark of a failed transfer) becomes "N/A".
+    QString measuredSpeedOrNA(const QString& str);
+
     class Group {
     public:
         mutable QMutex mutex;

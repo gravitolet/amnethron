@@ -622,8 +622,8 @@ void MainWindow::querySpeedtest(const QMap<QString, int>& tag2entID, bool testCu
 
         if (res.result.value().error.value().empty() && !res.result.value().cancelled.value())
         {
-            if (!res.result.value().dl_speed.value().empty()) profile->dl_speed = QString::fromStdString(res.result.value().dl_speed.value());
-            if (!res.result.value().ul_speed.value().empty()) profile->ul_speed = QString::fromStdString(res.result.value().ul_speed.value());
+            if (!res.result.value().dl_speed.value().empty()) profile->dl_speed = Configs::measuredSpeedOrNA(QString::fromStdString(res.result.value().dl_speed.value()));
+            if (!res.result.value().ul_speed.value().empty()) profile->ul_speed = Configs::measuredSpeedOrNA(QString::fromStdString(res.result.value().ul_speed.value()));
             if (profile->latency <= 0 && res.result.value().latency.value() > 0) profile->latency = res.result.value().latency.value();
             if (!res.result->server_country.value().empty()) profile->test_country = CountryNameToCode(QString::fromStdString(res.result.value().server_country.value()));
             refresh_proxy_list({profile->id});
@@ -758,8 +758,8 @@ void MainWindow::runSpeedTest(const QString& config, const QString& xrayConfig, 
         }
 
         if (res.error.value().empty()) {
-            ent->dl_speed = QString::fromStdString(res.dl_speed.value());
-            ent->ul_speed = QString::fromStdString(res.ul_speed.value());
+            ent->dl_speed = Configs::measuredSpeedOrNA(QString::fromStdString(res.dl_speed.value()));
+            ent->ul_speed = Configs::measuredSpeedOrNA(QString::fromStdString(res.ul_speed.value()));
             // A successful test lifts a failed-latency mark too, so the server is a candidate again.
             if (ent->latency <= 0) ent->latency = std::max<int>(res.latency.value(), 0);
             ent->is_broken = false;

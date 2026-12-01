@@ -43,6 +43,11 @@ namespace Configs
         return 0.0;
     }
 
+    QString measuredSpeedOrNA(const QString& str)
+    {
+        return bitrateToBps(str) < 0 ? QStringLiteral("N/A") : str;
+    }
+
     bool Group::SortProfiles(GroupSortAction sortAction, bool waitForLock) {
         if (waitForLock) {
             mutex.lock();
