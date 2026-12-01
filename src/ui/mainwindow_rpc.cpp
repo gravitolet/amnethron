@@ -38,6 +38,63 @@ namespace {
         {"https://www.google.com/", 32768}, // page size is not fixed, hence the lower bar
     };
     constexpr int kTrafficProbeTimeoutMs = 8000;
+
+    // While a group speed test runs the core's single SpeedTest progress slot belongs to it, so the
+    // watchdog falls back to a light URL test (RPC Test) that does not touch that slot.
+    constexpr const char *kTrafficLightProbeUrls[] = {
+        "http://www.google.com/generate_204",
+        "https://www.youtube.com/generate_204",
+        "http://cp.cloudflare.com/",
+    };
+    constexpr int kTrafficLightProbeTimeoutMs = 4000;
+
+    struct TrafficProbeOutcome {
+        bool ok = false;
+        int latency = 0;
+        QString error;
+    };
+
+    // Simple-download probe: the download must complete with at least minBytes.
+    TrafficProbeOutcome probeTrafficByDownload(const char *url, qint64 minBytes) {
+        libcore::SpeedTestRequest req;
+        req.test_current = true;
+        req.use_default_outbound = true;
+        req.simple_download = true;
+        req.test_download = false;
+        req.test_upload = false;
+        req.only_country = false;
+        req.simple_download_addr = url;
+        req.timeout_ms = kTrafficProbeTimeoutMs;
+
+        bool rpcOK = false;
+        auto result = defaultClient->SpeedTest(&rpcOK, req);
+        if (!rpcOK || result.results.empty()) return {false, 0, "RPC test failed"};
+        const auto &res = result.results[0];
+        if (!res.error.value().empty()) return {false, 0, QString::fromStdString(res.error.value())};
+        if (res.cancelled.value()) return {false, 0, "Traffic check cancelled"};
+        if (res.dl_bytes.value() < minBytes) {
+            // A block that cuts the connection after a few KB passes headers but stalls the body.
+            return {false, 0, QString("Transfer from %1 stalled at %2 of %3 bytes")
+                .arg(QString::fromLatin1(url)).arg(res.dl_bytes.value()).arg(minBytes)};
+        }
+        return {true, res.latency.value(), {}};
+    }
+
+    // Light probe for the time a group speed test owns the core's SpeedTest slot.
+    TrafficProbeOutcome probeTrafficByUrlTest(const char *url) {
+        libcore::TestReq req;
+        req.test_current = true;
+        req.url = url;
+        req.test_timeout_ms = kTrafficLightProbeTimeoutMs;
+
+        bool rpcOK = false;
+        auto result = defaultClient->Test(&rpcOK, req);
+        if (!rpcOK || result.results.empty()) return {false, 0, "RPC test failed"};
+        const auto &res = result.results[0];
+        const int latency = res.latency_ms.value();
+        if (res.error.value().empty() && latency > 0) return {true, latency, {}};
+        return {false, 0, QString::fromStdString(res.error.value())};
+    }
 }
 
 void MainWindow::setup_rpc(QLocalSocket *socket) {
@@ -483,6 +540,7 @@ void MainWindow::speedtest_current_group(const QList<int>& profileIDs, bool test
     }
 
     currentUnderTest.store(testCurrent);
+    groupSpeedtestActive.store(true);
 
     runOnNewThread([this, profileIDs, testCurrent, onFinished]() {
         stopSpeedtest.store(false);
@@ -523,6 +581,7 @@ void MainWindow::speedtest_current_group(const QList<int>& profileIDs, bool test
         const bool completed = !stopSpeedtest.load();
         dataViewHtmlGenerator_.clearTestSections();
         UpdateDataView(true);
+        groupSpeedtestActive.store(false);
         speedtestRunning.unlock();
         runOnUiThread([=,this]{
             refresh_proxy_list(profileIDs);
@@ -657,7 +716,19 @@ void MainWindow::runSpeedTest(const QString& config, const QString& xrayConfig, 
     auto result = defaultClient->SpeedTest(&rpcOK, req);
     doneMu->unlock();
     //
-    if (!rpcOK || result.results.empty()) return;
+    // Name of the tested server for the journal; a batch has no single one.
+    const auto testedName = [&]() -> QString {
+        const auto tested = testCurrent ? running : (entID != -1 ? Configs::dataManager->profilesRepo->GetProfile(entID) : nullptr);
+        return tested ? tested->outbound->DisplayTypeAndName() : tr("batch of %1 servers").arg(outboundTags.size());
+    };
+    if (!rpcOK) {
+        MW_show_log(tr("[%1] speed test: core did not answer (timeout or connection lost), result lost").arg(testedName()));
+        return;
+    }
+    if (result.results.empty()) {
+        MW_show_log(tr("[%1] speed test: core returned no results").arg(testedName()));
+        return;
+    }
 
     for (const auto &res: result.results) {
         if (testCurrent) entID = running ? running->id : -1;
@@ -675,7 +746,10 @@ void MainWindow::runSpeedTest(const QString& config, const QString& xrayConfig, 
             continue;
         }
 
-        if (res.cancelled.value()) continue;
+        if (res.cancelled.value()) {
+            MW_show_log(tr("[%1] speed test cancelled").arg(ent->outbound->DisplayTypeAndName()));
+            continue;
+        }
 
         if (res.error.value().empty()) {
             ent->dl_speed = QString::fromStdString(res.dl_speed.value());
@@ -1234,51 +1308,38 @@ void MainWindow::checkCurrentProfileTraffic() {
     }
 
     // Deliberately not gated on speedtestRunning: a large group test runs for most of the
-    // interval and the watchdog must not go blind meanwhile. The core shares one progress
-    // slot, so the group test indicator may briefly show this probe; the group test's final
-    // results come from its own RPC reply.
+    // time and the watchdog must not go blind meanwhile. The core has one shared isRunning
+    // flag and progress slot for SpeedTest, so a SpeedTest probe would reset it in the middle
+    // of the group test; while groupSpeedtestActive is set the probe is a light URL test instead.
     auto currentProfile = running;
     runOnNewThread([this, currentProfile]() {
         bool anySuccess = false;
         QString lastError;
         int successfulLatency = 0;
 
-        for (const auto& target : kTrafficProbeTargets) {
+        // Decided once per round so the probe kind does not flip midway.
+        const bool groupTest = groupSpeedtestActive.load();
+        std::vector<TrafficProbeTarget> targets;
+        if (groupTest) {
+            for (const char *lightUrl : kTrafficLightProbeUrls) targets.push_back({lightUrl, 0});
+        } else {
+            targets.assign(std::begin(kTrafficProbeTargets), std::end(kTrafficProbeTargets));
+        }
+
+        for (const auto& [url, minBytes] : targets) {
             if (running != currentProfile || Configs::dataManager->settingsRepo->prepare_exit) {
                 trafficWatchdogRunning.store(false);
                 return;
             }
 
-            libcore::SpeedTestRequest req;
-            req.test_current = true;
-            req.use_default_outbound = true;
-            req.simple_download = true;
-            req.test_download = false;
-            req.test_upload = false;
-            req.only_country = false;
-            req.simple_download_addr = target.url;
-            req.timeout_ms = kTrafficProbeTimeoutMs;
-
-            bool rpcOK = false;
-            auto result = defaultClient->SpeedTest(&rpcOK, req);
-            if (!rpcOK || result.results.empty()) {
-                lastError = "RPC test failed";
-                continue;
-            }
-            const auto& res = result.results[0];
-            if (!res.error.value().empty()) {
-                lastError = QString::fromStdString(res.error.value());
-            } else if (res.cancelled.value()) {
-                lastError = "Traffic check cancelled";
-            } else if (res.dl_bytes.value() < target.minBytes) {
-                // A block that cuts the connection after a few KB passes headers but stalls the body.
-                lastError = QString("Transfer from %1 stalled at %2 of %3 bytes")
-                    .arg(QString::fromLatin1(target.url)).arg(res.dl_bytes.value()).arg(target.minBytes);
-            } else {
+            const auto outcome = groupTest ? probeTrafficByUrlTest(url)
+                                           : probeTrafficByDownload(url, minBytes);
+            if (outcome.ok) {
                 anySuccess = true;
-                successfulLatency = res.latency.value();
+                successfulLatency = outcome.latency;
                 break;
             }
+            lastError = outcome.error;
         }
 
         if (running == currentProfile && !Configs::dataManager->settingsRepo->prepare_exit) {

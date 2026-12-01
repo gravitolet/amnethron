@@ -4,6 +4,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QRegularExpression>
 
 namespace {
     constexpr qint64 kMaxLogFileSize = 2 * 1024 * 1024;
@@ -26,7 +27,15 @@ void FileLogger::rotate() {
     QFile::rename(path, path + ".1");
 }
 
+bool FileLogger::isCoreChatter(const QString &line) {
+    // sing-box "INFO[1234] inbound/outbound connection ..." lines: thousands per minute,
+    // they would rotate every useful line out of the file within minutes.
+    static const QRegularExpression re(R"(^\s*(?:\x1b\[[0-9;]*m)?(?:INFO|DEBUG|TRACE)(?:\x1b\[[0-9;]*m)?\[)");
+    return re.match(line).hasMatch();
+}
+
 void FileLogger::append(const QString &line) {
+    if (isCoreChatter(line)) return;
     if (!open()) return;
     if (file.size() > kMaxLogFileSize) {
         rotate();

@@ -469,7 +469,13 @@ namespace API {
     {
         libcore::SpeedTestResponse reply;
         std::vector<uint8_t> resp;
-        auto status = channel->Call("SpeedTest", spb::pb::serialize<std::string>(request), resp);
+        // The default 30 s I/O timeout is shorter than one FULL test: speedtest.net server lookup
+        // (unbounded) + download phase + upload phase, each up to timeout_ms. The GUI would give up,
+        // rpcOK=false and the result would be lost. COUNTRY mode sends a whole batch of outbounds
+        // run country_concurrency at a time, so it gets a larger multiple.
+        const int perTest = std::max(request.timeout_ms.value(), 0);
+        const int waitMs = std::max(30000, (request.only_country.value() ? 10 : 2) * perTest + 60000);
+        auto status = channel->Call("SpeedTest", spb::pb::serialize<std::string>(request), resp, waitMs);
 
         if (status == CALL_OK && tryDeserialize(resp, reply)) {
             *rpcOK = true;
