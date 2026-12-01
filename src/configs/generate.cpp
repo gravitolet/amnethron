@@ -558,8 +558,8 @@ namespace Configs {
         }
 
         // FakeIP
-        if (Configs::dataManager->settingsRepo->fake_dns) {
-            servers += QJsonObject{
+        if (Configs::dataManager->settingsRepo->fake_dns && !ctx->forTest) {
+            servers +=QJsonObject{
                     {"tag", "dns-fake"},
                     {"type", "fakeip"},
                     {"inet4_range", "198.18.0.0/15"},
@@ -587,13 +587,15 @@ namespace Configs {
                 };
         }
 
-        const bool useDirectFinalDNS = dataManager->settingsRepo->dns_final_out == "direct";
+        // The test config has no dns-remote server (no "proxy" outbound to detour
+        // through), so its final DNS is always direct, whatever the settings say.
+        const bool useDirectFinalDNS = ctx->forTest || dataManager->settingsRepo->dns_final_out == "direct";
 
         // Symmetric to the direct carve-out above: when the final DNS is direct,
         // proxy-routed sites would otherwise resolve via direct DNS, so route
         // them to remote DNS. "proxy" and "remote" both use remote DNS; only
         // explicit "direct" should fall back to local DNS.
-        if (dnsDeps->needProxyDnsRules && useDirectFinalDNS) {
+        if (dnsDeps->needProxyDnsRules && useDirectFinalDNS && !ctx->forTest) {
             rules += QJsonObject{
                     {"rule_set", dnsDeps->proxyRuleSets},
                     {"domain", dnsDeps->proxyDomains},
@@ -1597,7 +1599,8 @@ namespace Configs {
         for (const auto& proxy : profiles) entIDs << proxy->id;
         ctx->buildPrerequisities->dnsDeps->directDomains = QListStr2QJsonArray(getEntDomains(entIDs, ctx->error));
         if (!ctx->buildPrerequisities->dnsDeps->directDomains.isEmpty()) ctx->buildPrerequisities->dnsDeps->needDirectDnsRules = true;
-        buildDNSSection(ctx);
+        // Not the user's DNS object: it refers to dns-remote / the "proxy" outbound, absent in a test.
+        buildDNSSection(ctx, false);
         if (!ctx->error.isEmpty())
         {
             res->error = ctx->error;

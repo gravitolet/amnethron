@@ -544,6 +544,11 @@ void MainWindow::speedtest_current_group(const QList<int>& profileIDs, bool test
 
     runOnNewThread([this, profileIDs, testCurrent, onFinished]() {
         stopSpeedtest.store(false);
+        // The watchdog's download probe (bounded by kTrafficProbeTimeoutMs) may still hold the core's
+        // SpeedTest slot; later probes are light because groupSpeedtestActive is already set.
+        for (int waitedMs = 0; trafficDownloadProbeActive.load() && waitedMs < 2 * kTrafficProbeTimeoutMs; waitedMs += 100) {
+            QThread::msleep(100);
+        }
         if (!testCurrent)
         {
             dataViewHtmlGenerator_.seedSpeedTest(profileIDs.size());
@@ -722,7 +727,8 @@ void MainWindow::runSpeedTest(const QString& config, const QString& xrayConfig, 
         return tested ? tested->outbound->DisplayTypeAndName() : tr("batch of %1 servers").arg(outboundTags.size());
     };
     if (!rpcOK) {
-        MW_show_log(tr("[%1] speed test: core did not answer (timeout or connection lost), result lost").arg(testedName()));
+        // The reason (timeout / core not running / connection lost / core error text) is in the lines the RPC client just logged.
+        MW_show_log(tr("[%1] speed test failed, result lost (reason in the IPC lines above)").arg(testedName()));
         return;
     }
     if (result.results.empty()) {
@@ -1332,8 +1338,22 @@ void MainWindow::checkCurrentProfileTraffic() {
                 return;
             }
 
-            const auto outcome = groupTest ? probeTrafficByUrlTest(url)
-                                           : probeTrafficByDownload(url, minBytes);
+            TrafficProbeOutcome outcome;
+            if (groupTest) {
+                outcome = probeTrafficByUrlTest(url);
+            } else {
+                // Handshake with speedtest_current_group: it raises groupSpeedtestActive and then waits
+                // for this flag, so either it sees the download in flight or we see the group test.
+                trafficDownloadProbeActive.store(true);
+                if (groupSpeedtestActive.load()) {
+                    // A group test started after this round chose its probe kind: the next round is light.
+                    trafficDownloadProbeActive.store(false);
+                    trafficWatchdogRunning.store(false);
+                    return;
+                }
+                outcome = probeTrafficByDownload(url, minBytes);
+                trafficDownloadProbeActive.store(false);
+            }
             if (outcome.ok) {
                 anySuccess = true;
                 successfulLatency = outcome.latency;

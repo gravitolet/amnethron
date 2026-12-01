@@ -185,6 +185,9 @@ private:
     // True while speedtest_current_group works (it holds speedtestRunning). The core has one
     // shared SpeedTest progress slot, so the traffic watchdog must not use SpeedTest meanwhile.
     std::atomic<bool> groupSpeedtestActive = false;
+    // True while the traffic watchdog's download probe (a SpeedTest call) is in flight; a group
+    // test waits for it so the probe cannot reset the core's progress slot in the middle of the test.
+    std::atomic<bool> trafficDownloadProbeActive = false;
     //
     Configs_sys::CoreProcess *core_process = nullptr;
     QMutex coreProcessMutex; // serializes core_process init (DS_cores) vs IPC newConnection (UI)

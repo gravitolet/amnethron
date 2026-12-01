@@ -20,6 +20,25 @@
 
 namespace API {
 
+    // Result of LocalSocketChannel::Call. A failed call tells what went wrong, so the journal
+    // can tell a dead core from a core that refused the request.
+    constexpr int CALL_OK = 0;
+    constexpr int CALL_CORE_ERROR = 1;      // the core answered with an error (its text is logged)
+    constexpr int CALL_TIMEOUT = 2;         // no answer within the wait
+    constexpr int CALL_LOST = 3;            // the connection dropped / was replaced while waiting
+    constexpr int CALL_CORE_DOWN = -1919;   // the core process is not running, nothing was sent
+
+    static QString describeCallFailure(const QString &method, int status) {
+        const auto prefix = QString("IPC call %1 failed: ").arg(method);
+        switch (status) {
+            case CALL_CORE_ERROR: return prefix + "the core returned an error (see the [Core error] line above)";
+            case CALL_TIMEOUT: return prefix + "no answer from the core within the timeout";
+            case CALL_LOST: return prefix + "connection to the core lost";
+            case CALL_CORE_DOWN: return prefix + "the core is not running";
+            default: return prefix + QString("code %1").arg(status);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // LocalSocketChannel — multiplexed framing over QLocalSocket
     //
@@ -54,6 +73,7 @@ namespace API {
             std::mutex          mu;
             std::condition_variable cv;
             bool                done   = false;
+            bool                lost   = false; // woken by a connection drop, not by a response
             quint8              status = 1;     // default: error
             QByteArray          data;
         };
@@ -80,6 +100,7 @@ namespace API {
             std::lock_guard<std::mutex> lock(pending_mu);
             for (auto &call : pending) {
                 std::lock_guard<std::mutex> cg(call->mu);
+                call->lost = true;
                 call->done = true;
                 call->cv.notify_one();
             }
@@ -178,10 +199,10 @@ namespace API {
             }, Qt::QueuedConnection);
         }
 
-        // Returns 0 on success, non-zero on failure.
+        // Returns CALL_OK on success, otherwise one of the CALL_* failure codes.
         int Call(const QString &methodName, const std::string &req,
                  std::vector<uint8_t> &rsp, int timeout_ms = 0) {
-            if (!Configs::dataManager->settingsRepo->core_running) return -1919;
+            if (!Configs::dataManager->settingsRepo->core_running) return CALL_CORE_DOWN;
 
             const int ms = (timeout_ms > 0) ? timeout_ms : kIOTimeoutMs;
 
@@ -240,13 +261,14 @@ namespace API {
             }
 
             std::lock_guard<std::mutex> g(call->mu);
-            if (!ok || call->status != 0) {
-                if (ok && call->status != 0)
-                    MW_show_log("[Core error] " + QString::fromUtf8(call->data));
-                return 1;
+            if (!ok) return CALL_TIMEOUT;
+            if (call->lost) return CALL_LOST;
+            if (call->status != 0) {
+                MW_show_log("[Core error] " + QString::fromUtf8(call->data));
+                return CALL_CORE_ERROR;
             }
             rsp.assign(call->data.begin(), call->data.end());
-            return 0;
+            return CALL_OK;
         }
     };
 
@@ -283,11 +305,10 @@ namespace API {
         channel->Reconnect(socket);
     }
 
-#define CALL_OK 0
-
+// Used in the Client methods: __func__ is the method name, `status` the Call result.
 #define NOT_OK      \
     *rpcOK = false; \
-    MW_show_log(QString("IPC call failed (code %1)\n").arg(status));
+    MW_show_log(describeCallFailure(__func__, status));
 
     QString Client::Start(bool *rpcOK, const libcore::LoadConfigReq &request) {
         libcore::ErrorResp reply;

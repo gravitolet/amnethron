@@ -132,6 +132,16 @@ namespace Configs {
             else object[key] = value;
         }
 
+        // For fields that xray declares as plain integers (not ranges): a JSON string there makes xray
+        // fail with "cannot unmarshal string into ... of type int64". A non-integer text stays a
+        // string so xray reports the user's value instead of the field silently vanishing.
+        void exportIntegerString(QJsonObject& object, const QString& key, const QString& value) {
+            bool isInteger = false;
+            const qlonglong number = value.trimmed().toLongLong(&isInteger);
+            if (isInteger) object[key] = number;
+            else exportString(object, key, value);
+        }
+
         void exportBool(QJsonObject& object, const QString& key, bool value) {
             if (value) object[key] = true;
             else object.remove(key);
@@ -488,9 +498,9 @@ namespace Configs {
         exportBool(extraObj, "noSSEHeader", noSSEHeader);
         exportString(extraObj, "scMaxEachPostBytes", scMaxEachPostBytes);
         exportString(extraObj, "scMinPostsIntervalMs", scMinPostsIntervalMs);
-        exportString(extraObj, "scMaxBufferedPosts", scMaxBufferedPosts);
+        exportIntegerString(extraObj, "scMaxBufferedPosts", scMaxBufferedPosts);   // int64 in xray
         exportString(extraObj, "scStreamUpServerSecs", scStreamUpServerSecs);
-        exportString(extraObj, "serverMaxHeaderBytes", serverMaxHeaderBytes);
+        exportIntegerString(extraObj, "serverMaxHeaderBytes", serverMaxHeaderBytes);   // int32 in xray
         if (mode == "stream-one") {
             extraObj.remove("downloadSettings");
         } else if (!downloadSettings.isEmpty()) {
