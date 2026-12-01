@@ -3,6 +3,8 @@ param(
     [string]$BuildDir = (Join-Path $env:LOCALAPPDATA 'CodexBuild\AmneThron-win64'),
     [string]$Configuration = 'RelWithDebInfo',
     [int]$Parallel = 4,
+    # Visual Studio / Build Tools root: cmake, Ninja and VsDevCmd are taken from it.
+    [string]$VsRoot = 'C:\Program Files\Microsoft Visual Studio\2022\Community',
     [switch]$Clean,
     [switch]$Run,
     [switch]$StopExisting,
@@ -76,8 +78,8 @@ if (-not (Test-Path -LiteralPath $StageCore)) {
     throw "Required runtime core is missing: $StageCore"
 }
 
-$cmake = 'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-$vsDevCmd = 'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat'
+$cmake = Join-Path $VsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+$vsDevCmd = Join-Path $VsRoot 'Common7\Tools\VsDevCmd.bat'
 if (-not (Test-Path -LiteralPath $cmake)) { throw "CMake not found: $cmake" }
 if (-not (Test-Path -LiteralPath $vsDevCmd)) { throw "VsDevCmd not found: $vsDevCmd" }
 if (-not (Test-Path -LiteralPath $QtCMakePrefix)) { throw "Qt CMake prefix not found: $QtCMakePrefix" }
