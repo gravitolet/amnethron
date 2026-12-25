@@ -29,7 +29,10 @@ try {
 if ($exitCode -ne 0) { throw "Inno Setup failed with exit code $exitCode" }
 $output = Get-Item -LiteralPath (Join-Path $outDir "ThroneSetup-$Version.exe")
 $info = $output.VersionInfo
-if ($output.Length -le 0 -or $info.ProductName -ne 'AmneThron' -or "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)" -ne $Version) {
+$numericVersion = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+Write-Host "Setup product='$($info.ProductName)' fixed=$numericVersion file='$($info.FileVersion)' productVersion='$($info.ProductVersion)'"
+if ($output.Length -le 0 -or ([string]$info.ProductName).TrimEnd() -cne 'AmneThron' -or $numericVersion -ne $Version -or
+    ([string]$info.ProductVersion).TrimEnd() -cne $Version) {
     throw "Installer does not match AmneThron $Version"
 }
 $hash = (Get-FileHash -LiteralPath $output.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
