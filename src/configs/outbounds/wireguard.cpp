@@ -606,8 +606,8 @@ namespace Configs {
                 else if (key == "i3") i3 = value, enable_amnezia = true;
                 else if (key == "i4") i4 = value, enable_amnezia = true;
                 else if (key == "i5") i5 = value, enable_amnezia = true;
-                else if (key == "headerprotectionkey" || key == "header_protection_key") header_protection_key = value, enable_amnezia = true;
-                else if (key == "contentpaddingaddition" || key == "content_padding_addition") content_padding_addition = value, enable_amnezia = true;
+                else if (key == "headerprotectionkey" || key == "header_protection_key" || key == "hpk") header_protection_key = wireguardHeaderKey(value), enable_amnezia = true;
+                else if (key == "contentpaddingaddition" || key == "content_padding_addition" || key == "cpa") content_padding_addition = value, enable_amnezia = true;
                 else if (key == "rekeyaftertime" || key == "rekey_after_time") rekey_after_time = value, enable_amnezia = true;
                 else if (key == "rekeytimeout" || key == "rekey_timeout") rekey_timeout = value, enable_amnezia = true;
                 else if (key == "rejectaftertime" || key == "reject_after_time") reject_after_time = value, enable_amnezia = true;
@@ -718,6 +718,9 @@ namespace Configs {
             enable_amnezia = true;
         }
         // Panels' amneziawg:// links spell these without underscores, as the INI keys are.
+        // Older AmneThron exports also accept the two abbreviated v3 parameters.
+        if (query.hasQueryItem("hpk")) header_protection_key = QueryValue(query, "hpk").trimmed(), enable_amnezia = true;
+        if (query.hasQueryItem("cpa")) content_padding_addition = QueryValue(query, "cpa").trimmed(), enable_amnezia = true;
         for (const auto &[key, alias, target] :
              {std::tuple{"header_protection_key", "headerprotectionkey", &header_protection_key},
               std::tuple{"content_padding_addition", "contentpaddingaddition", &content_padding_addition},
@@ -809,6 +812,8 @@ namespace Configs {
         }
         const QJsonObject source = block.isEmpty() ? object : object.value(block).toObject();
         QJsonObject amnezia;
+        if (source.contains("hpk")) amnezia.insert("header_protection_key", source.value("hpk"));
+        if (source.contains("cpa")) amnezia.insert("content_padding_addition", source.value("cpa"));
         for (const auto& key : wireguardAmneziaKeys) {
             if (source.contains(key)) amnezia.insert(key, source.value(key));
         }

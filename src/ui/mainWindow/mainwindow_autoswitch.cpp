@@ -2,6 +2,7 @@
 
 #include <QCheckBox>
 #include <QSignalBlocker>
+#include <cmath>
 
 #include "include/api/RPC.h"
 #include "include/configs/common/Outbound.h"
@@ -18,7 +19,7 @@ namespace {
     double speedScore(const Configs::Profile &profile) {
         const auto down = Configs::bitrateToBps(profile.dl_speed);
         const auto up = Configs::bitrateToBps(profile.ul_speed);
-        return down > 0 && up > 0 ? down * up : 0;
+        return down > 0 && up > 0 && std::isfinite(down * up) ? down * up : 0;
     }
 
     // A quick 204 may succeed even when the server stalls after the first few KiB.
@@ -123,7 +124,15 @@ void MainWindow::refreshAutoSelection() {
 }
 
 void MainWindow::testGroupSpeed(const QList<int> &ids, bool current, bool interactive) {
-    if (!current && ids.isEmpty()) return;
+    if ((!current && ids.isEmpty()) || Configs::dataManager->settingsRepo->prepare_exit) return;
+    // The core has a single SpeedTest progress stream. Defer a manual request while the
+    // watchdog owns it, without blocking the event loop or testing a different connection.
+    if (m_trafficCheck) {
+        QTimer::singleShot(200, this, [this, ids, current, interactive, generation = m_connectionGeneration] {
+            if (generation == m_connectionGeneration) testGroupSpeed(ids, current, interactive);
+        });
+        return;
+    }
     const auto active = runningSnapshot();
     const auto id = active ? active->id : -1;
     const auto generation = m_connectionGeneration;
@@ -173,7 +182,7 @@ void MainWindow::switchServer(int id, bool failed) {
     if (select_mode || !db.settingsRepo->auto_switch_enabled || db.settingsRepo->prepare_exit) return;
     const auto active = runningSnapshot();
     if (active && active->id != id) return;
-    if (!failed && !active) return;
+    if (!failed && (!active || connection()->connectionState() != ConnectionState::Running)) return;
     const auto current = db.profilesRepo->GetProfile(id);
     if (!current) return;
     const auto group = db.groupsRepo->GetGroup(current->gid);
