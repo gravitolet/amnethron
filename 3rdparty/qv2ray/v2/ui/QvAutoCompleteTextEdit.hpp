@@ -63,7 +63,11 @@ namespace Qv2ray {
 
             public:
                 AutoCompleteTextEdit(const QString &prefix, const QStringList &sourceStrings, QWidget *parent = nullptr);
+                AutoCompleteTextEdit(const QString &prefix, QAbstractItemModel *sourceModel, QWidget *parent = nullptr);
                 ~AutoCompleteTextEdit();
+
+                // For lists whose values may contain spaces, such as program names and paths.
+                void setSpacesAllowed(bool allowed) { spacesAllowed = allowed; }
 
             protected:
                 void keyPressEvent(QKeyEvent *e) override;
@@ -75,13 +79,12 @@ namespace Qv2ray {
             private:
                 QString lineUnderCursor() const;
                 QString wordUnderCursor() const;
-                void updateCompletionPrefix(const QString &text);
-                int completionPopupWidth();
-                void showCompletionPopup();
+                void selectCompletion(const QString &line);
+                void showPopup();
 
                 QString prefix;
                 QCompleter *c = nullptr;
-                int popupWidth = -1;
+                bool spacesAllowed = false;
             };
         } // namespace widgets
     }     // namespace ui

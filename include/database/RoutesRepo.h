@@ -3,83 +3,98 @@
 #include "Database.h"
 #include "include/database/entities/RouteProfile.h"
 #include <3rdparty/SQLiteCpp/include/SQLiteCpp.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <map>
+#include <optional>
 #include <QString>
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QMutex>
+#include <QSet>
 
 namespace Configs {
     class RoutesRepo {
     private:
         Database& db;
         mutable std::mutex mutex;
-        // Identity map: id -> weak_ptr<RouteProfile>
         mutable std::map<int, std::weak_ptr<RouteProfile>> identityMap;
+        std::atomic<quint64> revision{0};
 
-        // Helper to serialize RouteRule to JSON
-        QJsonObject routeRuleToJson(const RouteRule* rule) const;
-        
-        // Helper to deserialize RouteRule from JSON
-        std::shared_ptr<RouteRule> routeRuleFromJson(const QJsonObject& json) const;
-        
-        // Helper to serialize RouteProfile to JSON
-        QJsonObject routeProfileToJson(const RouteProfile* routeProfile) const;
-        
-        // Helper to deserialize RouteProfile from JSON
         std::shared_ptr<RouteProfile> routeProfileFromJson(const QJsonObject& json) const;
         
-        // Save route profile to database (internal helper)
         void saveToDatabase(const RouteProfile* routeProfile, int id) const;
+
+        // Throws, so the caller's transaction aborts.
+        void saveToDatabaseInTx(const RouteProfile* routeProfile, int id) const;
         
-        // Load route profile from database (including rules)
         std::shared_ptr<RouteProfile> loadFromDatabase(int id) const;
         
-        // Build route profile from current row (id, name, default_outbound_id); rules left empty
+        // Rules are left empty.
         std::shared_ptr<RouteProfile> routeProfileFromProfileRow(SQLite::Statement& stmt) const;
         
-        // Build rule JSON from current row; rule columns start at baseCol (0 = name at col 0, 1 = name at col 1)
-        QJsonObject ruleJsonFromRow(SQLite::Statement& stmt, int baseCol) const;
+        // baseCol is the column index the rule name sits at.
+        std::shared_ptr<RouteRule> ruleFromRow(SQLite::Statement& stmt, int baseCol) const;
 
-        // Load rules for given profile ids (one SELECT IN chunk); appends to byId[profileId]->Rules.
+        // Appends to byId[profileId]->Rules rather than replacing.
         void loadRulesForProfileIdsChunk(const QList<int>& profileIds, std::map<int, std::shared_ptr<RouteProfile>>& byId) const;
         
-        // Create tables if they don't exist
         void createTables() const;
 
         [[nodiscard]] bool routeRulesColumnExists(const char* columnName) const;
 
-        // Get next available route profile ID
+        [[nodiscard]] bool routeProfilesColumnExists(const char* columnName) const;
+
         int NewRouteProfileID() const;
+
+        // Points every group override at the global profile again, stops a deleted profile's subscription from
+        // importing, and moves current_route_id off a deleted id.
+        void forgetDeleted(const QSet<int>& deleted, const QSet<int>& owners);
 
     public:
         explicit RoutesRepo(Database& database);
         
-        // Create a new route profile (doesn't save to DB yet, id will be -1)
+        // Not saved yet: id stays -1 until AddRouteProfile.
         [[nodiscard]] static std::shared_ptr<RouteProfile> NewRouteProfile();
         
-        // Add route profile to database (assigns ID and saves)
         bool AddRouteProfile(std::shared_ptr<RouteProfile>& routeProfile);
         
-        // Get route profile by ID (uses identity map)
         std::shared_ptr<RouteProfile> GetRouteProfile(int id) const;
-        
-        // Delete route profile from database
+
+        // Without loading the rules; nullopt when the profile follows the global DNS settings or does not exist.
+        std::optional<RouteDns> GetCustomDns(int id) const;
+
+        // Without loading the rules; nullopt when the profile does not exist.
+        std::optional<QString> GetRouteProfileName(int id) const;
+
+        // Without loading it.
+        bool HasRouteProfile(int id) const;
+
+        // The routing profiles group gid's subscription imports into (source_gid), lowest id first.
+        QList<int> OwnedBy(int gid) const;
+
+        // Every delete resets what pointed at the profile; see forgetDeleted.
         void DeleteRouteProfile(int id);
-        
-        // Update route profiles (replaces all)
-        void UpdateRouteProfiles(const QList<std::shared_ptr<RouteProfile>>& routeProfiles);
-        
-        // Get all route profile IDs in order
+
+        void DeleteRouteProfiles(const QList<int>& ids);
+
+        // Saves the list and deletes removedIds; a profile created elsewhere meanwhile is left alone.
+        void UpdateRouteProfiles(const QList<std::shared_ptr<RouteProfile>>& routeProfiles, const QList<int>& removedIds);
+
+        // In the user's order, which every list and menu of routing profiles follows.
         QList<int> GetAllRouteProfileIds() const;
 
         QList<std::shared_ptr<RouteProfile>> GetAllRouteProfiles() const;
+
+        // Unknown ids are skipped and unlisted profiles follow in their current order; returns whether the order changed.
+        bool SetRouteProfilesOrder(const QList<int>& ids);
         
-        // Save route profile to database (manual save, like old Save() method)
-        // Only saves if route profile has a valid ID (id >= 0)
+        // No-op unless id >= 0.
         bool Save(const std::shared_ptr<RouteProfile>& routeProfile);
+
+        // Any thread; moves with every write.
+        quint64 Revision() const { return revision.load(); }
     };
 }

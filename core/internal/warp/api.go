@@ -11,23 +11,35 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	tf "github.com/sagernet/sing-box/common/tlsfragment"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json/badoption"
 )
 
 const (
-	defaultAPIHost = "api.cloudflareclient.com"
-	apiVersion     = "v0a4471"
-	clientVersion  = "a-6.35-4471"
-	userAgent      = "WARP for Android"
-	maxBodySize    = 1 << 20
-	dialTimeout    = 10 * time.Second
+	apiVersion    = "v0a4471"
+	clientVersion = "a-6.35-4471"
+	userAgent     = "WARP for Android"
+	maxBodySize   = 1 << 20
+	dialTimeout   = 10 * time.Second
 	// Some ISPs stall the handshake for 5-10 s before letting it complete.
 	tlsHandshakeTimeout = 10 * time.Second
 )
+
+// Used when none are configured; api.devices.cloudflare.com still answers where DPI stalls api.cloudflareclient.com.
+var defaultAPIHosts = []string{"api.cloudflareclient.com", "api.devices.cloudflare.com"}
+
+// HostCount is how many hosts a registration with apiHosts may try, for sizing its deadline.
+func HostCount(apiHosts []string) int {
+	return len(normalizeHosts(apiHosts))
+}
 
 type registerRequest struct {
 	Key          string `json:"key"`
@@ -92,10 +104,15 @@ type client struct {
 	httpClient *http.Client
 }
 
-func newClient(proxy string) (*client, error) {
+type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+func newClient(proxy string, fragment TLSFragmentOptions, dial DialFunc) (*client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	}
+	transport.DialContext = dial
 	transport.TLSHandshakeTimeout = tlsHandshakeTimeout
 	if proxy != "" {
 		proxyURL, err := url.Parse(proxy)
@@ -103,6 +120,39 @@ func newClient(proxy string) (*client, error) {
 			return nil, E.Cause(err, "parse proxy")
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
+	} else if fragment.Method != "" {
+		method := option.TLSFragment(fragment.Method)
+		switch method {
+		case C.TLSFragmentSegment, C.TLSFragmentDisorder, C.TLSFragmentRecord:
+		default:
+			return nil, E.New("unknown TLS fragment method: ", fragment.Method)
+		}
+		fallbackDelay := C.TLSFragmentFallbackDelay
+		if fragment.FallbackDelay != "" {
+			// The sing-box option parser, so the GUI's duration syntax (e.g. "1d") means the same here.
+			var delay badoption.Duration
+			err := delay.UnmarshalJSON([]byte(strconv.Quote(fragment.FallbackDelay)))
+			if err != nil {
+				return nil, E.Cause(err, "parse TLS fragment fallback delay")
+			}
+			if delay < 0 {
+				return nil, E.New("invalid TLS fragment fallback delay: ", fragment.FallbackDelay)
+			}
+			fallbackDelay = delay.Build()
+		}
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dial(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			// ctx only bounds the ClientHello's ACK wait, and the transport's TLS handshake runs under this same dial ctx.
+			fragmentConn, err := tf.NewConn(conn, ctx, method, fallbackDelay)
+			if err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return fragmentConn, nil
+		}
 	}
 	return &client{httpClient: &http.Client{Transport: transport}}, nil
 }
@@ -211,7 +261,7 @@ func normalizeHosts(hosts []string) []string {
 		}
 	}
 	if len(result) == 0 {
-		return []string{defaultAPIHost}
+		return slices.Clone(defaultAPIHosts)
 	}
 	return result
 }

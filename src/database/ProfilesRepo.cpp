@@ -1,121 +1,78 @@
 #include "include/database/ProfilesRepo.h"
+#include <QSemaphore>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
-#include <QByteArray>
 #include <map>
 
 #include "include/database/GroupsRepo.h"
-#include "include/ui/mainwindow.h"
-
-#ifdef Q_OS_WIN
-#include <windows.h>
-#include <wincrypt.h>
-#endif
+#include "include/configs/common/OutboundFactory.h"
+#include "include/configs/outbounds/tailscale.h"
+#include "include/engine/Lifecycle.h"
+#include "include/global/Configs.hpp"
+#include "include/global/Logger.hpp"
 
 
 namespace Configs {
     namespace {
-        constexpr auto kEncryptedOutboundPrefix = "enc:v1:dpapi:";
+        constexpr auto kProfilesRepoUpdateSql = R"(
+            UPDATE profiles SET
+                type = ?, name = ?, gid = ?, latency = ?, latency_at = ?, dl_speed = ?, ul_speed = ?, test_country = ?,
+                ip_out = ?, outbound_json = ?, traffic_dl = ?, traffic_up = ?, endpoint_json = ?, service_checks = ?,
+                updated_at = strftime('%s', 'now')
+            WHERE id = ?
+        )";
 
-        bool isEncryptedOutboundJson(const QString& value) {
-            return value.startsWith(QString::fromLatin1(kEncryptedOutboundPrefix));
+        void profilesRepoBindUpdate(SQLite::Statement& stmt, const ProfileInsertRow& row) {
+            int i = 1;
+            stmt.bind(i++, row.type);
+            stmt.bind(i++, row.name);
+            stmt.bind(i++, row.gid);
+            stmt.bind(i++, row.latency);
+            stmt.bind(i++, static_cast<int64_t>(row.latency_at));
+            stmt.bind(i++, row.dl_speed);
+            stmt.bind(i++, row.ul_speed);
+            stmt.bind(i++, row.test_country);
+            stmt.bind(i++, row.ip_out);
+            stmt.bind(i++, row.outbound_json);
+            stmt.bind(i++, static_cast<int64_t>(row.traffic_dl));
+            stmt.bind(i++, static_cast<int64_t>(row.traffic_up));
+            stmt.bind(i++, row.endpoint_json);
+            stmt.bind(i++, row.service_checks);
+            stmt.bind(i, row.id);
         }
 
-#ifdef Q_OS_WIN
-        DATA_BLOB makeBlob(QByteArray& bytes) {
-            DATA_BLOB blob;
-            blob.cbData = static_cast<DWORD>(bytes.size());
-            blob.pbData = reinterpret_cast<BYTE*>(bytes.data());
-            return blob;
-        }
-
-        DATA_BLOB makeConstBlob(const QByteArray& bytes) {
-            DATA_BLOB blob;
-            blob.cbData = static_cast<DWORD>(bytes.size());
-            blob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(bytes.constData()));
-            return blob;
-        }
-
-        QByteArray profileEncryptionEntropy() {
-            return QByteArrayLiteral("AmneThron:local-profile-outbound-json:v1");
-        }
-
-        bool encryptLocalProfileJson(const QString& plainText, QString& encryptedText) {
-            QByteArray plain = plainText.toUtf8();
-            QByteArray entropyBytes = profileEncryptionEntropy();
-            DATA_BLOB input = makeBlob(plain);
-            DATA_BLOB entropy = makeBlob(entropyBytes);
-            DATA_BLOB output{};
-
-            if (!CryptProtectData(&input, L"AmneThron local profile", &entropy, nullptr, nullptr,
-                                  CRYPTPROTECT_UI_FORBIDDEN, &output)) {
-                return false;
-            }
-
-            QByteArray cipher(reinterpret_cast<const char*>(output.pbData), static_cast<int>(output.cbData));
-            LocalFree(output.pbData);
-            encryptedText = QString::fromLatin1(kEncryptedOutboundPrefix)
-                + QString::fromLatin1(cipher.toBase64(QByteArray::OmitTrailingEquals));
-            return true;
-        }
-
-        bool decryptLocalProfileJson(const QString& encryptedText, QString& plainText) {
-            if (!isEncryptedOutboundJson(encryptedText)) {
-                plainText = encryptedText;
-                return true;
-            }
-
-            const QString payload = encryptedText.mid(QString::fromLatin1(kEncryptedOutboundPrefix).size());
-            QByteArray cipher = QByteArray::fromBase64(payload.toLatin1(), QByteArray::OmitTrailingEquals);
-            if (cipher.isEmpty()) return false;
-
-            QByteArray entropyBytes = profileEncryptionEntropy();
-            DATA_BLOB input = makeConstBlob(cipher);
-            DATA_BLOB entropy = makeBlob(entropyBytes);
-            DATA_BLOB output{};
-
-            if (!CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr,
-                                    CRYPTPROTECT_UI_FORBIDDEN, &output)) {
-                return false;
-            }
-
-            QByteArray plain(reinterpret_cast<const char*>(output.pbData), static_cast<int>(output.cbData));
-            LocalFree(output.pbData);
-            plainText = QString::fromUtf8(plain);
-            return true;
-        }
-#else
-        bool encryptLocalProfileJson(const QString& plainText, QString& encryptedText) {
-            encryptedText = plainText;
-            return false;
-        }
-
-        bool decryptLocalProfileJson(const QString& encryptedText, QString& plainText) {
-            plainText = encryptedText;
-            return !isEncryptedOutboundJson(encryptedText);
-        }
-#endif
-    }
+        struct ProfilesRepoColumnRow {
+            int id = -1;
+            int latency = 0;
+            long long latencyAt = 0;
+            std::string ipOut;
+            std::string testCountry;
+            std::string dlSpeed;
+            std::string ulSpeed;
+            std::string serviceChecks;
+        };
+    } // namespace
 
     ProfilesRepo::ProfilesRepo(Database& database) : db(database) {
+        writer.setMaxThreadCount(1);
+        writer.setExpiryTimeout(-1);
         createTables();
     }
 
-    bool ProfilesRepo::profilesColumnExists(const char* columnName) const {
-        auto q = db.query("PRAGMA table_info(profiles)");
-        if (!q) return false;
-        while (q->executeStep()) {
-            if (q->getColumn(1).getString() == columnName) return true;
-        }
-        return false;
+    ProfilesRepo::~ProfilesRepo() {
+        writer.waitForDone();
+    }
+
+    bool ProfilesRepo::WaitForWrites(int timeoutMs) {
+        // The writer is ordered, so once this marker runs, every write queued before it has landed.
+        const auto reached = std::make_shared<QSemaphore>();
+        writer.start([reached] { reached->release(); });
+        return reached->tryAcquire(1, timeoutMs);
     }
 
     void ProfilesRepo::createTables() const {
-        // Note: This table has a foreign key to groups(id).
-        // Ensure GroupsRepo::createTables() is called before this method
-        // to avoid foreign key constraint errors.
-        // Create profiles table
+        // groups(id) FK: GroupsRepo::createTables() must run before this.
         db.exec(R"(
             CREATE TABLE IF NOT EXISTS profiles (
                 id INTEGER PRIMARY KEY,
@@ -123,7 +80,6 @@ namespace Configs {
                 name TEXT,
                 gid INTEGER NOT NULL DEFAULT 0,
                 latency INTEGER NOT NULL DEFAULT 0,
-                is_broken INTEGER NOT NULL DEFAULT 0,
                 dl_speed TEXT,
                 ul_speed TEXT,
                 test_country TEXT,
@@ -131,185 +87,55 @@ namespace Configs {
                 outbound_json TEXT NOT NULL,
                 traffic_dl INTEGER NOT NULL DEFAULT 0,
                 traffic_up INTEGER NOT NULL DEFAULT 0,
+                endpoint_json TEXT NOT NULL DEFAULT '{}',
+                service_checks TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
                 updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
                 FOREIGN KEY(gid) REFERENCES groups(id) ON DELETE CASCADE
             )
         )");
 
-        if (!profilesColumnExists("is_broken")) {
-            db.exec("ALTER TABLE profiles ADD COLUMN is_broken INTEGER NOT NULL DEFAULT 0");
-        }
+        if (!profilesColumnExists("latency_at"))
+            db.exec("ALTER TABLE profiles ADD COLUMN latency_at INTEGER NOT NULL DEFAULT 0");
+        if (!profilesColumnExists("endpoint_json"))
+            db.exec("ALTER TABLE profiles ADD COLUMN endpoint_json TEXT NOT NULL DEFAULT '{}'");
+        if (!profilesColumnExists("service_checks"))
+            db.exec("ALTER TABLE profiles ADD COLUMN service_checks TEXT NOT NULL DEFAULT ''");
 
         db.exec("CREATE INDEX IF NOT EXISTS idx_profiles_name ON profiles(name)");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_profiles_type ON profiles(type)");
     }
 
-    bool ProfilesRepo::shouldEncryptOutboundJson(int gid) const {
-        auto groupQuery = db.query("SELECT COALESCE(url, '') FROM groups WHERE id = ?", gid);
-        if (!groupQuery || !groupQuery->executeStep()) {
-            return true;
+    bool ProfilesRepo::profilesColumnExists(const char* columnName) const {
+        auto pragma = db.query("PRAGMA table_info(profiles)");
+        if (!pragma) return false;
+        while (pragma->executeStep()) {
+            if (pragma->getColumn(1).getText() == std::string(columnName)) return true;
         }
-        return QString::fromStdString(groupQuery->getColumn(0).getText()).trimmed().isEmpty();
-    }
-
-    QString ProfilesRepo::outboundJsonForStorage(int gid, const QString& outboundJson) const {
-        if (outboundJson.isEmpty() || isEncryptedOutboundJson(outboundJson)) return outboundJson;
-        if (!shouldEncryptOutboundJson(gid)) return outboundJson;
-
-        QString encrypted;
-        if (encryptLocalProfileJson(outboundJson, encrypted)) {
-            return encrypted;
-        }
-        return outboundJson;
-    }
-
-    QString ProfilesRepo::outboundJsonFromStorage(const QString& storedOutboundJson) const {
-        QString decrypted;
-        if (decryptLocalProfileJson(storedOutboundJson, decrypted)) {
-            return decrypted;
-        }
-        return storedOutboundJson;
-    }
-
-    void ProfilesRepo::NormalizeLocalProfileStorageEncryption() const {
-        QList<std::pair<int, QString>> updates;
-        {
-            auto query = db.query(R"(
-                SELECT p.id, p.gid, COALESCE(g.url, ''), p.outbound_json
-                FROM profiles p
-                LEFT JOIN groups g ON g.id = p.gid
-            )");
-            if (!query) return;
-
-            while (query->executeStep()) {
-                const int profileId = query->getColumn(0).getInt();
-                const bool localProfile = QString::fromStdString(query->getColumn(2).getText()).trimmed().isEmpty();
-                const QString storedOutboundJson = QString::fromStdString(query->getColumn(3).getText());
-                if (storedOutboundJson.isEmpty()) continue;
-
-                const bool encrypted = isEncryptedOutboundJson(storedOutboundJson);
-                QString normalizedOutboundJson;
-                if (localProfile && !encrypted) {
-                    normalizedOutboundJson = outboundJsonForStorage(query->getColumn(1).getInt(), storedOutboundJson);
-                } else if (!localProfile && encrypted) {
-                    normalizedOutboundJson = outboundJsonFromStorage(storedOutboundJson);
-                } else {
-                    continue;
-                }
-
-                if (normalizedOutboundJson.isEmpty() || normalizedOutboundJson == storedOutboundJson) continue;
-                updates.append({profileId, normalizedOutboundJson});
-            }
-        }
-
-        for (const auto& [profileId, normalizedOutboundJson] : updates) {
-            db.exec(
-                "UPDATE profiles SET outbound_json = ?, updated_at = strftime('%s', 'now') WHERE id = ?",
-                normalizedOutboundJson.toStdString(),
-                profileId);
-        }
-    }
-
-    QJsonObject ProfilesRepo::profileToJson(const Profile* profile) const {
-        QJsonObject json;
-        
-        // Simple fields
-        json["type"] = profile->type;
-        json["name"] = profile->outbound->name;
-        json["id"] = profile->id;
-        json["gid"] = profile->gid;
-        json["latency"] = profile->latency;
-        json["is_broken"] = profile->is_broken;
-        json["dl_speed"] = profile->dl_speed;
-        json["ul_speed"] = profile->ul_speed;
-        json["test_country"] = profile->test_country;
-        json["ip_out"] = profile->ip_out;
-        
-        // Complex objects - serialize to JSON strings
-        if (profile->outbound) {
-            json["outbound"] = profile->outbound->ExportToJson();
-        }
-        
-        json["traffic_dl"] = static_cast<qint64>(profile->traffic_downlink);
-        json["traffic_up"] = static_cast<qint64>(profile->traffic_uplink);
-        
-        return json;
+        return false;
     }
 
     std::shared_ptr<Profile> ProfilesRepo::profileFromJson(const QJsonObject& json) const {
         auto profile = std::make_shared<Profile>();
         
-        // Simple fields
         profile->type = json["type"].toString();
         profile->name = json["name"].toString();
         profile->id = json["id"].toInt();
         profile->gid = json["gid"].toInt();
         profile->latency = json["latency"].toInt();
-        profile->is_broken = json["is_broken"].toBool(false);
+        profile->latency_at = json["latency_at"].toVariant().toLongLong();
         profile->dl_speed = json["dl_speed"].toString();
         profile->ul_speed = json["ul_speed"].toString();
         profile->test_country = json["test_country"].toString();
         profile->ip_out = json["ip_out"].toString();
-        
-        // Reconstruct outbound (bean is not needed in new implementation)
-        QString type = profile->type;
-        if (type == "hysteria2") {
-            type = "hysteria";
-        }
-        
-        Configs::outbound* outbound = nullptr;
-        
-        // Create outbound based on type (bean is legacy, not needed)
-        if (type == "socks") {
-            outbound = new Configs::socks();
-        } else if (type == "http") {
-            outbound = new Configs::http();
-        } else if (type == "shadowsocks") {
-            outbound = new Configs::shadowsocks();
-        } else if (type == "chain") {
-            outbound = new Configs::chain();
-        } else if (type == "vmess") {
-            outbound = new Configs::vmess();
-        } else if (type == "trojan") {
-            outbound = new Configs::Trojan();
-        } else if (type == "vless") {
-            outbound = new Configs::vless();
-        } else if (type == "xrayvless") {
-            outbound = new Configs::xrayVless();
-        } else if (type == "hysteria" || type == "hysteria2") {
-            outbound = new Configs::hysteria();
-        } else if (type == "tuic") {
-            outbound = new Configs::tuic();
-        } else if (type == "juicity") {
-            outbound = new Configs::juicity();
-        } else if (type == "trusttunnel") {
-            outbound = new Configs::trusttunnel();
-        } else if (type == "anytls") {
-            outbound = new Configs::anyTLS();
-        } else if (type == "shadowtls") {
-            outbound = new Configs::shadowtls();
-        } else if (type == "wireguard") {
-            outbound = new Configs::wireguard();
-        } else if (type == "tailscale") {
-            outbound = new Configs::tailscale();
-        } else if (type == "ssh") {
-            outbound = new Configs::ssh();
-        } else if (type == "custom") {
-            outbound = new Configs::Custom();
-        } else if (type == "extracore") {
-            outbound = new Configs::extracore();
-        } else if (type == "naive") {
-            outbound = new Configs::naive();
-        } else if (type == "direct") {
-            outbound = new Configs::direct();
-        } else {
-            outbound = new Configs::outbound();
-            outbound->invalid = true;
-        }
+        profile->service_checks = json["service_checks"].toString();
+        profile->endpoint = EndpointSource::FromJson(json["endpoint"].toObject());
+
+        Configs::outbound* outbound = Configs::NewOutboundByType(profile->type);
 
         profile->outbound = std::shared_ptr<Configs::outbound>(outbound);
-        
-        // Parse complex objects from JSON
+        profile->outbound->profile_id = profile->id;
+
         if (json.contains("outbound") && json["outbound"].isObject()) {
             profile->outbound->ParseFromJson(json["outbound"].toObject());
         }
@@ -323,74 +149,51 @@ namespace Configs {
     }
 
     void ProfilesRepo::saveToDatabase(const Profile* profile, int id) const {
-        QJsonObject json = profileToJson(profile);
-        QJsonDocument doc(json);
-        QString jsonStr = QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
-        
         QString outboundJson;
         if (profile->outbound) {
             QJsonDocument outboundDoc(profile->outbound->ExportToJson());
             outboundJson = QString::fromUtf8(outboundDoc.toJson(QJsonDocument::Compact));
-            outboundJson = outboundJsonForStorage(profile->gid, outboundJson);
         }
         QString name = profile->outbound ? profile->outbound->name : QString();
-        const long long traffic_dl = static_cast<long long>(profile->traffic_downlink);
-        const long long traffic_up = static_cast<long long>(profile->traffic_uplink);
-        
-        auto checkQuery = db.query("SELECT id FROM profiles WHERE id = ?", id);
-        bool exists = checkQuery && checkQuery->executeStep();
-        
-        if (exists) {
-            db.exec(R"(
-                UPDATE profiles
-                SET type = ?, name = ?, gid = ?, latency = ?, is_broken = ?, dl_speed = ?, ul_speed = ?,
-                    test_country = ?, ip_out = ?, outbound_json = ?,
-                    traffic_dl = ?, traffic_up = ?, updated_at = strftime('%s', 'now')
-                WHERE id = ?
-            )",
-                profile->type.toStdString(),
-                name.toStdString(),
-                profile->gid,
-                profile->latency,
-                profile->is_broken ? 1 : 0,
-                profile->dl_speed.toStdString(),
-                profile->ul_speed.toStdString(),
-                profile->test_country.toStdString(),
-                profile->ip_out.toStdString(),
-                outboundJson.toStdString(),
-                traffic_dl,
-                traffic_up,
-                id
-            );
-        } else {
-            db.exec(R"(
-                INSERT INTO profiles
-                (id, type, name, gid, latency, is_broken, dl_speed, ul_speed, test_country,
-                ip_out, outbound_json, traffic_dl, traffic_up)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            )",
-                id,
-                profile->type.toStdString(),
-                name.toStdString(),
-                profile->gid,
-                profile->latency,
-                profile->is_broken ? 1 : 0,
-                profile->dl_speed.toStdString(),
-                profile->ul_speed.toStdString(),
-                profile->test_country.toStdString(),
-                profile->ip_out.toStdString(),
-                outboundJson.toStdString(),
-                traffic_dl,
-                traffic_up
-            );
-        }
+        QString endpointJson = QString::fromUtf8(QJsonDocument(profile->endpoint.ToJson()).toJson(QJsonDocument::Compact));
+
+        db.exec(R"(
+            INSERT INTO profiles
+            (id, type, name, gid, latency, latency_at, dl_speed, ul_speed, test_country,
+            ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                type = excluded.type, name = excluded.name, gid = excluded.gid,
+                latency = excluded.latency, latency_at = excluded.latency_at,
+                dl_speed = excluded.dl_speed, ul_speed = excluded.ul_speed,
+                test_country = excluded.test_country, ip_out = excluded.ip_out,
+                outbound_json = excluded.outbound_json,
+                traffic_dl = excluded.traffic_dl, traffic_up = excluded.traffic_up,
+                endpoint_json = excluded.endpoint_json, service_checks = excluded.service_checks,
+                updated_at = strftime('%s', 'now')
+        )",
+            id,
+            profile->type.toStdString(),
+            name.toStdString(),
+            profile->gid,
+            profile->latency,
+            static_cast<long long>(profile->latency_at),
+            profile->dl_speed.toStdString(),
+            profile->ul_speed.toStdString(),
+            profile->test_country.toStdString(),
+            profile->ip_out.toStdString(),
+            outboundJson.toStdString(),
+            static_cast<long long>(profile->traffic_downlink),
+            static_cast<long long>(profile->traffic_uplink),
+            endpointJson.toStdString(),
+            profile->service_checks.toStdString()
+        );
     }
 
     ProfileInsertRow ProfilesRepo::profileToInsertRow(const Profile* profile, int id, int gid) const {
         QString outboundJson;
         if (profile->outbound) {
             outboundJson = QString::fromUtf8(QJsonDocument(profile->outbound->ExportToJson()).toJson(QJsonDocument::Compact));
-            outboundJson = outboundJsonForStorage(gid, outboundJson);
         }
         QString name = profile->outbound ? profile->outbound->name : QString();
         ProfileInsertRow row;
@@ -399,7 +202,7 @@ namespace Configs {
         row.name = name.toStdString();
         row.gid = gid;
         row.latency = profile->latency;
-        row.is_broken = profile->is_broken;
+        row.latency_at = static_cast<long long>(profile->latency_at);
         row.dl_speed = profile->dl_speed.toStdString();
         row.ul_speed = profile->ul_speed.toStdString();
         row.test_country = profile->test_country.toStdString();
@@ -407,7 +210,22 @@ namespace Configs {
         row.outbound_json = outboundJson.toStdString();
         row.traffic_dl = static_cast<long long>(profile->traffic_downlink);
         row.traffic_up = static_cast<long long>(profile->traffic_uplink);
+        row.endpoint_json = QJsonDocument(profile->endpoint.ToJson()).toJson(QJsonDocument::Compact).toStdString();
+        row.service_checks = profile->service_checks.toStdString();
         return row;
+    }
+
+    int ProfilesRepo::updateRow(const ProfileInsertRow& row) const {
+        try {
+            const auto stmt = db.queryThrow(kProfilesRepoUpdateSql);
+            profilesRepoBindUpdate(*stmt, row);
+            const int changed = stmt->exec();
+            db.countWrites(1);
+            return changed;
+        } catch (const std::exception& e) {
+            NotifyError("ProfilesRepo::Save", e);
+            return -1;
+        }
     }
 
     std::shared_ptr<Profile> ProfilesRepo::profileFromRow(SQLite::Statement& stmt) const {
@@ -417,29 +235,33 @@ namespace Configs {
         json["name"] = QString::fromStdString(stmt.getColumn(2).getText());
         json["gid"] = stmt.getColumn(3).getInt();
         json["latency"] = stmt.getColumn(4).getInt();
-        json["is_broken"] = (stmt.getColumn(5).getInt() != 0);
+        json["latency_at"] = static_cast<qint64>(stmt.getColumn(5).getInt64());
         json["dl_speed"] = QString::fromStdString(stmt.getColumn(6).getText());
         json["ul_speed"] = QString::fromStdString(stmt.getColumn(7).getText());
         json["test_country"] = QString::fromStdString(stmt.getColumn(8).getText());
         json["ip_out"] = QString::fromStdString(stmt.getColumn(9).getText());
 
         QString outboundJsonStr = QString::fromStdString(stmt.getColumn(10).getText());
-        outboundJsonStr = outboundJsonFromStorage(outboundJsonStr);
         QJsonDocument outboundDoc = QJsonDocument::fromJson(outboundJsonStr.toUtf8());
         if (!outboundDoc.isNull() && outboundDoc.isObject()) {
             json["outbound"] = outboundDoc.object();
         }
-        
+
         json["traffic_dl"] = static_cast<qint64>(stmt.getColumn(11).getInt64());
         json["traffic_up"] = static_cast<qint64>(stmt.getColumn(12).getInt64());
-        
+        if (const auto endpointDoc = QJsonDocument::fromJson(QByteArray(stmt.getColumn(13).getText()));
+            endpointDoc.isObject()) {
+            json["endpoint"] = endpointDoc.object();
+        }
+        json["service_checks"] = QString::fromStdString(stmt.getColumn(14).getText());
+
         return profileFromJson(json);
     }
 
     std::shared_ptr<Profile> ProfilesRepo::loadFromDatabase(int id) const {
         auto query = db.query(R"(
-            SELECT id, type, name, gid, latency, is_broken, dl_speed, ul_speed, test_country,
-                   ip_out, outbound_json, traffic_dl, traffic_up
+            SELECT id, type, name, gid, latency, latency_at, dl_speed, ul_speed, test_country,
+                   ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks
             FROM profiles WHERE id = ?
         )", id);
         if (!query || !query->executeStep()) {
@@ -449,57 +271,8 @@ namespace Configs {
     }
 
     std::shared_ptr<Profile> ProfilesRepo::NewProfile(const QString &type) {
-        Configs::outbound *outbound = nullptr;
-        
-        // Create outbound based on type (bean is legacy, not needed)
-        if (type == "socks") {
-            outbound = new Configs::socks();
-        } else if (type == "http") {
-            outbound = new Configs::http();
-        } else if (type == "shadowsocks") {
-            outbound = new Configs::shadowsocks();
-        } else if (type == "chain") {
-            outbound = new Configs::chain();
-        } else if (type == "vmess") {
-            outbound = new Configs::vmess();
-        } else if (type == "trojan") {
-            outbound = new Configs::Trojan();
-        } else if (type == "vless") {
-            outbound = new Configs::vless();
-        } else if (type == "xrayvless") {
-            outbound = new Configs::xrayVless();
-        } else if (type == "hysteria" || type == "hysteria2") {
-            outbound = new Configs::hysteria();
-        } else if (type == "tuic") {
-            outbound = new Configs::tuic();
-        } else if (type == "juicity") {
-            outbound = new Configs::juicity();
-        } else if (type == "trusttunnel") {
-            outbound = new Configs::trusttunnel();
-        } else if (type == "anytls") {
-            outbound = new Configs::anyTLS();
-        } else if (type == "shadowtls") {
-            outbound = new Configs::shadowtls();
-        } else if (type == "wireguard") {
-            outbound = new Configs::wireguard();
-        } else if (type == "tailscale") {
-            outbound = new Configs::tailscale();
-        } else if (type == "ssh") {
-            outbound = new Configs::ssh();
-        } else if (type == "custom") {
-            outbound = new Configs::Custom();
-        } else if (type == "extracore") {
-            outbound = new Configs::extracore();
-        } else if (type == "naive") {
-            outbound = new Configs::naive();
-        } else if (type == "direct") {
-            outbound = new Configs::direct();
-        } else {
-            outbound = new Configs::outbound();
-            outbound->invalid = true;
-        }
+        Configs::outbound* outbound = Configs::NewOutboundByType(type);
 
-        // Bean is legacy, pass nullptr
         return std::make_shared<Profile>(outbound, type);
     }
 
@@ -507,16 +280,21 @@ namespace Configs {
         if (profile->id >= 0) return false;
         int newId = NewProfileID();
         profile->id = newId;
+        if (profile->outbound) profile->outbound->profile_id = newId;
         profile->gid = gid < 0 ? Configs::dataManager->settingsRepo->current_group : gid;
-        QMutexLocker locker(&mutex);
-        identityMap[newId] = std::weak_ptr<Profile>(profile);
-        saveToDatabase(profile.get(), profile->id);
-        if (auto group = dataManager->groupsRepo->GetGroup(profile->gid)) {
-            group->AddProfile(profile->id);
-            dataManager->groupsRepo->Save(group);
-        } else {
-            return false;
+        {
+            QMutexLocker locker(&mutex);
+            // DeleteGroup holds this lock while it deletes, so a group found here outlives the insert.
+            if (dataManager->groupsRepo->GetGroup(profile->gid) == nullptr) return false;
+            identityMap[newId] = std::weak_ptr<Profile>(profile);
+            saveToDatabase(profile.get(), profile->id);
+            ++revision;
         }
+        auto group = dataManager->groupsRepo->GetGroup(profile->gid);
+        if (group == nullptr) return false;
+        group->AddProfile(profile->id);
+        dataManager->groupsRepo->Save(group);
+        RepositionLater(QList<std::shared_ptr<Profile>>{profile}, SortInput::Membership);
         return true;
     }
 
@@ -535,9 +313,11 @@ namespace Configs {
         int firstId = NewProfileIDRange(n);
 
         QMutexLocker locker(&mutex);
+        if (dataManager->groupsRepo->GetGroup(gid) == nullptr) return false;
         for (int i = 0; i < n; ++i) {
             int id = firstId + i;
             toAdd[i]->id = id;
+            if (toAdd[i]->outbound) toAdd[i]->outbound->profile_id = id;
             toAdd[i]->gid = gid;
             identityMap[id] = std::weak_ptr<Profile>(toAdd[i]);
         }
@@ -548,6 +328,7 @@ namespace Configs {
             rows.push_back(profileToInsertRow(toAdd[i].get(), toAdd[i]->id, toAdd[i]->gid));
         }
         db.execBatchInsertProfiles(rows);
+        ++revision;
 
         QList<int> profileIDs;
         for (const auto& profile : toAdd) {
@@ -571,6 +352,55 @@ namespace Configs {
         return profile;
     }
 
+    std::optional<QSet<int>> ProfilesRepo::MissingIds(const QSet<int>& ids) const {
+        QSet<int> missing;
+        QMutexLocker locker(&mutex);
+        try {
+            std::unique_ptr<SQLite::Statement> exists;
+            for (const int id : ids) {
+                if (const auto it = identityMap.find(id); it != identityMap.end() && !it->second.expired()) continue;
+                if (!exists) exists = db.queryThrow("SELECT 1 FROM profiles WHERE id = ?");
+                exists->reset();
+                exists->bind(1, id);
+                if (!exists->executeStep()) missing.insert(id);
+            }
+        } catch (const std::exception& e) {
+            NotifyError("ProfilesRepo::MissingIds", e);
+            return std::nullopt;
+        }
+        return missing;
+    }
+
+    std::optional<QHash<int, int>> ProfilesRepo::GetLatencies(const QList<int>& ids) const {
+        QHash<int, int> latencies;
+        QList<int> misses;
+        QMutexLocker locker(&mutex);
+        for (const int id : ids) {
+            if (const auto it = identityMap.find(id); it != identityMap.end()) {
+                if (const auto profile = it->second.lock()) {
+                    latencies.insert(id, profile->latency);
+                    continue;
+                }
+            }
+            misses.append(id);
+        }
+        try {
+            for (qsizetype off = 0; off < misses.size(); off += Configs::BATCH_LIMIT_READ) {
+                QString idList;
+                for (const int id : misses.mid(off, Configs::BATCH_LIMIT_READ)) {
+                    if (!idList.isEmpty()) idList += ',';
+                    idList += QString::number(id);
+                }
+                const auto query = db.queryThrow("SELECT id, latency FROM profiles WHERE id IN (" + idList.toStdString() + ")");
+                while (query->executeStep()) latencies.insert(query->getColumn(0).getInt(), query->getColumn(1).getInt());
+            }
+        } catch (const std::exception& e) {
+            NotifyError("ProfilesRepo::GetLatencies", e);
+            return std::nullopt;
+        }
+        return latencies;
+    }
+
     std::map<int, std::shared_ptr<Profile>> ProfilesRepo::loadProfilesByIdsChunk(const QList<int>& chunkIds) const {
         std::map<int, std::shared_ptr<Profile>> result;
         if (chunkIds.isEmpty()) return result;
@@ -579,8 +409,8 @@ namespace Configs {
             if (i > 0) idList += ",";
             idList += QString::number(chunkIds[i]);
         }
-        std::string sql = "SELECT id, type, name, gid, latency, is_broken, dl_speed, ul_speed, test_country, "
-                         "ip_out, outbound_json, traffic_dl, traffic_up FROM profiles WHERE id IN (" +
+        std::string sql = "SELECT id, type, name, gid, latency, latency_at, dl_speed, ul_speed, test_country, "
+                         "ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks FROM profiles WHERE id IN (" +
                          idList.toStdString() + ") ORDER BY id";
         auto query = db.query(sql);
         if (!query) return result;
@@ -667,8 +497,44 @@ namespace Configs {
         return result;
     }
 
+    QList<ProfilesRepo::Brief> ProfilesRepo::GetProfileBriefs(const QList<int>& ids) const {
+        QList<Brief> result;
+        if (ids.isEmpty()) return result;
+
+        std::map<int, Brief> byId;
+        QList<int> missingIds;
+        QMutexLocker locker(&mutex);
+        for (const int id : ids) {
+            if (const auto it = identityMap.find(id); it != identityMap.end()) {
+                if (const auto live = it->second.lock()) {
+                    byId[id] = {id, live->gid, live->outbound != nullptr ? live->outbound->name : live->name, live->type};
+                    continue;
+                }
+            }
+            missingIds.append(id);
+        }
+        for (qsizetype off = 0; off < missingIds.size(); off += Configs::BATCH_LIMIT_READ) {
+            QString idList;
+            for (const int id : missingIds.mid(off, Configs::BATCH_LIMIT_READ)) {
+                if (!idList.isEmpty()) idList += ",";
+                idList += QString::number(id);
+            }
+            const std::string sql = "SELECT id, gid, name, type FROM profiles WHERE id IN (" + idList.toStdString() + ")";
+            auto query = db.query(sql);
+            if (!query) continue;
+            while (query->executeStep()) {
+                const int id = query->getColumn(0).getInt();
+                byId[id] = {id, query->getColumn(1).getInt(), QString::fromStdString(query->getColumn(2).getText()),
+                            QString::fromStdString(query->getColumn(3).getText())};
+            }
+        }
+        for (const int id : ids) {
+            if (const auto it = byId.find(id); it != byId.end()) result.append(it->second);
+        }
+        return result;
+    }
+
     std::shared_ptr<Profile> ProfilesRepo::GetProfileByName(const QString& name) {
-        // Query by name using the index
         auto query = db.query("SELECT id FROM profiles WHERE name = ? LIMIT 1", name.toStdString());
         if (!query || !query->executeStep()) {
             return nullptr;
@@ -698,31 +564,53 @@ namespace Configs {
         return names;
     }
 
-    bool ProfilesRepo::BatchDeleteProfiles(QList<int>& ids, bool stopRunningProfile) {
+    bool ProfilesRepo::BatchDeleteProfiles(QList<int>& ids, bool stopRunningProfile, bool interactive, QList<HopReference>* clearedHops) {
         QSet<int> groupIDs;
-        if (ids.contains(dataManager->settingsRepo->started_id)) {
-            if (stopRunningProfile) GetMainWindow()->profile_stop(false, true, false);
-            else ids.removeAll(dataManager->settingsRepo->started_id);
+        if (const int startedId = Engine::Lifecycle::ResumeTargetId(); ids.contains(startedId)) {
+            if (stopRunningProfile) Engine::Lifecycle::StopRunningProfile(false, true, false, interactive);
+            else ids.removeAll(startedId);
         }
+        if (ids.isEmpty()) return true;
         auto profiles = GetProfileBatch(ids);
+        QList<int> existing;
         for (const auto& ent : profiles) {
             groupIDs.insert(ent->gid);
+            existing << ent->id;
         }
+        const std::vector<int> idVec(ids.begin(), ids.end());
+        const bool deleted = DeleteAndForget([&](QList<int>& deletedIds) {
+            const bool ok = db.transaction("ProfilesRepo::BatchDeleteProfiles", [&] {
+                db.execDeleteByIdInThrow("profiles", "id", idVec);
+                return true;
+            });
+            if (ok) deletedIds = existing;
+            return ok;
+        });
+        // Listings change only once the rows are gone, so a failed delete leaves no unlisted rows behind.
+        if (!deleted) return false;
         for (auto groupID : groupIDs) {
             auto group = dataManager->groupsRepo->GetGroup(groupID);
             if (!group) {
-                MW_show_log("Could not find group with id " + Int2String(groupID));
-                return false;
+                MW_show_log("Could not find group with id " + Int2String(groupID) + "; its profiles were deleted anyway");
+                continue;
             }
             group->RemoveProfileBatch(ids);
             dataManager->groupsRepo->Save(group);
         }
-        QMutexLocker locker(&mutex);
-        for (int id : ids) identityMap.erase(id);
-        if (!ids.isEmpty()) {
-            std::vector<int> idVec(ids.begin(), ids.end());
-            db.execDeleteByIdIn("profiles", "id", idVec);
+        auto cleared = dataManager->groupsRepo->ClearHopReferences(QSet<int>(existing.cbegin(), existing.cend()));
+        if (clearedHops != nullptr) *clearedHops = std::move(cleared);
+        return true;
+    }
+
+    bool ProfilesRepo::DeleteAndForget(const std::function<bool(QList<int>& deletedIds)>& deleteRows) {
+        QList<int> deletedIds;
+        {
+            QMutexLocker locker(&mutex);
+            if (!deleteRows(deletedIds)) return false;
+            for (const int id : deletedIds) identityMap.erase(id);
+            ++revision;
         }
+        RemoveTailscaleState(deletedIds);
         return true;
     }
 
@@ -737,8 +625,28 @@ namespace Configs {
         return ids;
     }
 
+    QList<int> ProfilesRepo::GetProfileIdsByType(const QString& type) const {
+        QList<int> ids;
+        auto query = db.query("SELECT id FROM profiles WHERE type = ? ORDER BY id", type.toStdString());
+        if (query) {
+            while (query->executeStep()) {
+                ids.append(query->getColumn(0).getInt());
+            }
+        }
+        return ids;
+    }
+
+    QList<int> ProfilesRepo::GetProfileIdsByTypeContaining(const QString& type, const QString& needle) const {
+        QList<int> ids;
+        auto query = db.query("SELECT id FROM profiles WHERE type = ? AND instr(lower(outbound_json), ?) > 0 ORDER BY id",
+                              type.toStdString(), needle.toLower().toStdString());
+        if (query) {
+            while (query->executeStep()) ids.append(query->getColumn(0).getInt());
+        }
+        return ids;
+    }
+
     int ProfilesRepo::NewProfileID() const {
-        // Atomically increment and get the new ID using RETURNING clause (DB atomic, no lock required)
         auto query = db.query("UPDATE entity_ids SET profile_last_id = profile_last_id + 1 RETURNING profile_last_id");
         if (query && query->executeStep()) {
             return query->getColumn(0).getInt();
@@ -748,7 +656,7 @@ namespace Configs {
 
     int ProfilesRepo::NewProfileIDRange(int n) const {
         if (n <= 0) return 0;
-        // Atomically reserve n IDs; RETURNING gives the new value (old + n), so first ID = newValue - n + 1
+        // RETURNING gives the new value (old + n), so the first id is newValue - n + 1.
         auto query = db.query("UPDATE entity_ids SET profile_last_id = profile_last_id + ? RETURNING profile_last_id", n);
         if (query && query->executeStep()) {
             int newValue = query->getColumn(0).getInt();
@@ -761,12 +669,19 @@ namespace Configs {
         if (!profile || profile->id < 0) {
             return false;
         }
-        
+        const auto row = profileToInsertRow(profile.get(), profile->id, profile->gid);
+
         QMutexLocker locker(&mutex);
-        saveToDatabase(profile.get(), profile->id);
-        identityMap[profile->id] = std::weak_ptr<Profile>(profile);
-        
-        return true;
+        // Under the lock: a row deleted after the UPDATE must not come back through the identity map.
+        const int changed = updateRow(row);
+        if (changed > 0) {
+            identityMap[profile->id] = std::weak_ptr<Profile>(profile);
+            ++revision;
+            return true;
+        }
+        locker.unlock();
+        if (changed == 0) LOG_DEBUG(QString("Profile %1 was deleted; not saving it").arg(profile->id));
+        return false;
     }
 
     bool ProfilesRepo::SaveTraffic(const std::shared_ptr<Profile>& profile) {
@@ -776,29 +691,120 @@ namespace Configs {
         const int id = profile->id;
         const long long dl = static_cast<long long>(profile->traffic_downlink);
         const long long up = static_cast<long long>(profile->traffic_uplink);
-        runOnNewThread([=, this] {
+        writer.start([=, this] {
             db.exec("UPDATE profiles SET traffic_dl = ?, traffic_up = ? WHERE id = ?", dl, up, id);
         });
         return true;
     }
 
-    void ProfilesRepo::SaveBatch(const QList<std::shared_ptr<Profile>>& profiles) {
-        runOnNewThread([=, this] {
-            QList<std::shared_ptr<Profile>> valid;
-            for (const auto& p : profiles) {
-                if (p && p->id >= 0) valid.append(p);
+    void ProfilesRepo::SaveTrafficBatch(const QList<std::shared_ptr<Profile>>& profiles) {
+        QList<std::shared_ptr<Profile>> valid;
+        for (const auto& p : profiles) {
+            if (p && p->id >= 0) valid.append(p);
+        }
+        if (valid.isEmpty()) return;
+        QMutexLocker locker(&mutex);
+        db.transaction("SaveTrafficBatch", [&] {
+            for (const auto& p : valid) {
+                db.execThrow("UPDATE profiles SET traffic_dl = ?, traffic_up = ? WHERE id = ?",
+                             static_cast<long long>(p->traffic_downlink),
+                             static_cast<long long>(p->traffic_uplink),
+                             p->id);
             }
-            if (valid.isEmpty()) return;
+            return true;
+        });
+    }
+
+    void ProfilesRepo::SaveBatch(const QList<std::shared_ptr<Profile>>& profiles) {
+        QList<std::shared_ptr<Profile>> valid;
+        for (const auto& p : profiles) {
+            if (p && p->id >= 0) valid.append(p);
+        }
+        if (valid.isEmpty()) return;
+        writer.start([valid, this] {
             std::vector<ProfileInsertRow> rows;
             rows.reserve(valid.size());
             for (const auto& p : valid) {
                 rows.push_back(profileToInsertRow(p.get(), p->id, p->gid));
             }
+            QList<std::shared_ptr<Profile>> saved;
             QMutexLocker locker(&mutex);
-            db.execBatchReplaceProfiles(rows);
-            for (const auto& p : valid) {
-                identityMap[p->id] = std::weak_ptr<Profile>(p);
+            const bool ok = db.transaction("ProfilesRepo::SaveBatch", [&] {
+                const auto stmt = db.queryThrow(kProfilesRepoUpdateSql);
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    stmt->reset();
+                    profilesRepoBindUpdate(*stmt, rows[i]);
+                    if (stmt->exec() > 0) saved << valid[static_cast<qsizetype>(i)];
+                }
+                db.countWrites(static_cast<int>(rows.size()));
+                return true;
+            });
+            if (!ok) return;
+            for (const auto& p : saved) identityMap[p->id] = std::weak_ptr<Profile>(p);
+            if (!saved.isEmpty()) ++revision;
+            locker.unlock();
+            if (const auto skipped = valid.size() - saved.size(); skipped > 0) {
+                LOG_DEBUG(QString("SaveBatch skipped %1 deleted profiles").arg(skipped));
             }
+        });
+    }
+
+    void ProfilesRepo::SaveColumns(const QList<std::shared_ptr<Profile>>& profiles, ProfileColumns columns) {
+        std::vector<ProfilesRepoColumnRow> rows;
+        rows.reserve(profiles.size());
+        for (const auto& p : profiles) {
+            if (!p || p->id < 0) continue;
+            ProfilesRepoColumnRow row;
+            row.id = p->id;
+            row.latency = p->latency;
+            row.latencyAt = static_cast<long long>(p->latency_at);
+            if (columns.testFlag(ProfileColumn::ExitIp)) {
+                row.ipOut = p->ip_out.toStdString();
+                row.testCountry = p->test_country.toStdString();
+            }
+            if (columns.testFlag(ProfileColumn::Speed)) {
+                row.dlSpeed = p->dl_speed.toStdString();
+                row.ulSpeed = p->ul_speed.toStdString();
+            }
+            if (columns.testFlag(ProfileColumn::ServiceChecks)) row.serviceChecks = p->service_checks.toStdString();
+            rows.push_back(std::move(row));
+        }
+        if (rows.empty() || !columns) return;
+
+        std::string sql = "UPDATE profiles SET ";
+        if (columns.testFlag(ProfileColumn::Latency)) sql += "latency = ?, latency_at = ?, ";
+        if (columns.testFlag(ProfileColumn::ExitIp)) sql += "ip_out = ?, test_country = ?, ";
+        if (columns.testFlag(ProfileColumn::Speed)) sql += "dl_speed = ?, ul_speed = ?, ";
+        if (columns.testFlag(ProfileColumn::ServiceChecks)) sql += "service_checks = ?, ";
+        sql += "updated_at = strftime('%s', 'now') WHERE id = ?";
+
+        writer.start([this, rows = std::move(rows), sql = std::move(sql), columns, held = profiles] {
+            int written = 0;
+            const bool ok = db.transaction("ProfilesRepo::SaveColumns", [&] {
+                const auto stmt = db.queryThrow(sql);
+                for (const auto& row : rows) {
+                    stmt->reset();
+                    int i = 1;
+                    if (columns.testFlag(ProfileColumn::Latency)) {
+                        stmt->bind(i++, row.latency);
+                        stmt->bind(i++, static_cast<int64_t>(row.latencyAt));
+                    }
+                    if (columns.testFlag(ProfileColumn::ExitIp)) {
+                        stmt->bind(i++, row.ipOut);
+                        stmt->bind(i++, row.testCountry);
+                    }
+                    if (columns.testFlag(ProfileColumn::Speed)) {
+                        stmt->bind(i++, row.dlSpeed);
+                        stmt->bind(i++, row.ulSpeed);
+                    }
+                    if (columns.testFlag(ProfileColumn::ServiceChecks)) stmt->bind(i++, row.serviceChecks);
+                    stmt->bind(i, row.id);
+                    written += stmt->exec();
+                }
+                db.countWrites(static_cast<int>(rows.size()));
+                return true;
+            });
+            if (ok && written > 0) ++revision;
         });
     }
 }

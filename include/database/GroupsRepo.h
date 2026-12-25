@@ -2,66 +2,104 @@
 
 #include "Database.h"
 #include "include/database/entities/Group.h"
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <map>
+#include <QByteArray>
+#include <QHash>
 #include <QJsonObject>
+#include <QList>
+#include <QSet>
+#include <QString>
 
 namespace Configs {
+    enum class HopRole { Front, Landing };
+
+    struct HopReference {
+        int groupId = -1;
+        QString groupName;
+        HopRole role = HopRole::Front;
+        int profileId = -1;
+    };
+
     class GroupsRepo {
     private:
         Database& db;
         mutable std::mutex mutex;
         mutable std::map<int, std::shared_ptr<Group>> memMap;
+        // Deleted ids: never reused, so Save refuses them for the rest of the process.
+        QSet<int> tombstones;
+        std::atomic<quint64> revision{0};
 
-        // Helper to serialize Group to JSON
         QJsonObject groupToJson(const Group* group) const;
         
-        // Helper to deserialize Group from JSON
         std::shared_ptr<Group> groupFromJson(const QJsonObject& json) const;
         
-        // Save group to database (internal helper)
         void saveToDatabase(const Group* group, int id) const;
         
-        // Load group from database
         std::shared_ptr<Group> loadFromDatabase(int id) const;
         
-        // Create tables if they don't exist
         void createTables() const;
 
         bool groupsColumnExists(const char* columnName) const;
 
-        // Get next available group ID
         int NewGroupID() const;
     public:
         explicit GroupsRepo(Database& database);
         
-        // Create a new group (doesn't save to DB yet, id will be -1)
+        // Not saved yet: id stays -1 until AddGroup.
         [[nodiscard]] static std::shared_ptr<Group> NewGroup();
         
-        // Add group to database (assigns ID and saves)
         bool AddGroup(std::shared_ptr<Group>& group);
         
-        // Get group by ID (uses identity map)
         std::shared_ptr<Group> GetGroup(int id) const;
         
-        // Get current group (reads current_group from SettingsRepo and returns the group)
+        // Resolves SettingsRepo::current_group.
         std::shared_ptr<Group> CurrentGroup() const;
         
-        // Delete group from database
-        void DeleteGroup(int id);
+        // Deletes the tab-order row, the group and its profiles (listed or not) in one transaction, and forgets them all.
+        // False when the deletion failed and nothing changed; otherwise other groups lose those profiles as front/landing proxy.
+        bool DeleteGroup(int id);
         
-        // Get all group IDs in order
         QList<int> GetAllGroupIds() const;
         
-        // Get groups tab order (UI display order)
         QList<int> GetGroupsTabOrder() const;
         
-        // Set groups tab order (UI display order)
+        // Deleted groups are left out.
         void SetGroupsTabOrder(const QList<int>& order);
         
-        // Save group to database (manual save, like old Save() method)
-        // Only saves if group has a valid ID (id >= 0)
+        // No-op unless id >= 0; false for a deleted id, which is not written back.
         bool Save(const std::shared_ptr<Group>& group);
+
+        // Save for the view fields alone: column widths and visibility, show_services and scroll_last_profile.
+        bool SaveView(const std::shared_ptr<Group>& group);
+
+        // Groups whose front or landing proxy is one of profileIds; exceptGroup (a group being deleted) is left out.
+        QList<HopReference> HopReferences(const QSet<int>& profileIds, int exceptGroup = -1) const;
+
+        // Sets those proxies to -1, saving and logging each; takes this repo's lock, so never call it with the lock held.
+        QList<HopReference> ClearHopReferences(const QSet<int>& deletedProfileIds);
+
+        // Exit countries from earlier IP tests, keyed by profile content digest: the country filter's memory of
+        // profiles it already removed, so a refresh does not import and test them again.
+        QHash<QByteArray, QString> CountryVerdicts(int gid) const;
+
+        void SetCountryVerdicts(int gid, const QHash<QByteArray, QString>& verdicts) const;
+
+        // Any thread; moves with every write, view-only ones such as column widths included.
+        quint64 Revision() const { return revision.load(); }
     };
+
+    class Profile;
+
+    // Keep sorted groups sorted from a background queue, one sort at a time; callable from any thread.
+    // The main window gets GroupOrderChanged for each group whose order moved, and for every full sort.
+
+    // For changes that can move any row.
+    void ResortLater(int gid);
+
+    // For a few changed rows; only groups whose sort reads `input` are queued.
+    void RepositionLater(const QHash<int, QList<int>>& changedByGroup, SortInput input);
+    void RepositionLater(const QList<std::shared_ptr<Profile>>& profiles, SortInput input);
 }

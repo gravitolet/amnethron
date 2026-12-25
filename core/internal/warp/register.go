@@ -38,11 +38,19 @@ type Identity struct {
 	Reserved      []byte
 }
 
-func Register(ctx context.Context, tunnelType string, proxy string, apiHosts []string) (*Identity, error) {
+// TLSFragmentOptions apply to direct API calls only: through a proxy the ClientHello is the proxy outbound's to shape.
+type TLSFragmentOptions struct {
+	// "" | segment | disorder | record
+	Method        string
+	FallbackDelay string
+}
+
+// dial, when not nil, makes the API calls' connections in place of a plain dialer.
+func Register(ctx context.Context, tunnelType string, proxy string, apiHosts []string, fragment TLSFragmentOptions, dial DialFunc) (*Identity, error) {
 	if tunnelType != TunnelWireGuard && tunnelType != TunnelMASQUE {
 		return nil, E.New("unknown tunnel type: ", tunnelType)
 	}
-	apiClient, err := newClient(proxy)
+	apiClient, err := newClient(proxy, fragment, dial)
 	if err != nil {
 		return nil, err
 	}

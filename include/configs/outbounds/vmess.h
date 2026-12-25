@@ -7,7 +7,7 @@
 namespace Configs
 {
 
-    inline QStringList vmessSecurity = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"};
+    inline QStringList vmessSecurity = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb"};
 
     class vmess : public outbound
     {
@@ -19,6 +19,7 @@ namespace Configs
         bool authenticated_length = false;
         std::shared_ptr<TLS> tls = std::make_shared<TLS>();
         QString packet_encoding = "xudp";
+        QString network;
         std::shared_ptr<Transport> transport = std::make_shared<Transport>();
         std::shared_ptr<Multiplex> multiplex = std::make_shared<Multiplex>();
 
@@ -46,7 +47,6 @@ namespace Configs
             return transport;
         }
 
-        // baseConfig overrides
         bool ParseFromLink(const QString& link) override;
         bool ParseFromJson(const QJsonObject& object) override;
         bool ParseFromClash(const clash::Proxies& object) override;
@@ -55,5 +55,8 @@ namespace Configs
         BuildResult Build() override;
 
         QString DisplayType() override;
+        SecurityInfo GetSecurity() override;
+
+        void Validate(Validation::Issues &issues) override;
     };
 }

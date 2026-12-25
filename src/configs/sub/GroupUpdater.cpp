@@ -1,1272 +1,1658 @@
-#include "include/database/entities/Profile.h"
-#include "include/global/HTTPRequestHelper.hpp"
-
 #include "include/configs/sub/GroupUpdater.hpp"
-#include "include/configs/sub/clash.hpp"
 
-#include <QInputDialog>
-#include <QUrlQuery>
-#include <QUrl>
-#include <QByteArray>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QJsonParseError>
-
-#include "include/configs/common/utils.h"
+#include "include/configs/generate.h"
+#include "include/configs/sub/ImportReport.hpp"
+#include "include/configs/sub/RouteUpdater.hpp"
+#include "include/configs/sub/SubscriptionFilter.hpp"
+#include "include/configs/sub/SubscriptionParser.hpp"
+#include "include/configs/sub/SubscriptionReconcile.hpp"
+#include "include/configs/sub/SubscriptionScan.hpp"
 #include "include/database/GroupsRepo.h"
 #include "include/database/ProfilesRepo.h"
+#include "include/engine/EngineEvents.h"
+#include "include/engine/Lifecycle.h"
+#include "include/global/HTTPRequestHelper.hpp"
+#include "include/global/Notice.hpp"
+#include "include/global/RunningProfiles.hpp"
+#include "include/global/Utils.hpp"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QJsonDocument>
+#include <QLocale>
+#include <QMutexLocker>
+#include <QRegularExpression>
+#include <QThreadPool>
+#include <QUrl>
+
+#include <algorithm>
+#include <atomic>
 
 namespace Subscription {
+    namespace {
+        constexpr int kInsertChunk = 500;
+        constexpr qint64 kMaxSubscriptionBytes = 64LL * 1024 * 1024;
+        constexpr qsizetype kMaxHeaderValue = 1000;
+        constexpr int kValidityCheckThreads = 10;
 
-    GroupUpdater *groupUpdater = new GroupUpdater;
-
-    int JsonEndIdx(const QString &str, int begin) {
-        int sz = str.length();
-        int counter = 1;
-        for (int i=begin+1;i<sz;i++) {
-            if (str[i] == '{') counter++;
-            if (str[i] == '}') counter--;
-            if (counter==0) return i;
+        QByteArray digest(const QByteArray &data) {
+            return QCryptographicHash::hash(data, QCryptographicHash::Sha256);
         }
-        return -1;
-    }
 
-    QList<QString> Disect(const QString &str) {
-        QList<QString> res = QList<QString>();
-        int idx=0;
-        int sz = str.size();
-        while(idx < sz) {
-            if (str[idx] == '\n') {
-                idx++;
-                continue;
+        QByteArray contentKeyOf(const Configs::Profile &ent) {
+            return digest(QJsonDocument(ent.outbound->ExportToJson()).toJson(QJsonDocument::Compact));
+        }
+
+        QByteArray identityKeyOf(const Configs::Profile &ent) {
+            return digest(ent.type.toUtf8() + '|' + QJsonDocument(ent.outbound->ExportIdentity()).toJson(QJsonDocument::Compact));
+        }
+
+        bool usableHeaderValue(const QString &value) {
+            return !value.isEmpty() && value.size() < kMaxHeaderValue && !value.contains('\n') && !value.contains('\r');
+        }
+
+        void applyCustomHwidParams(DeviceDetails &device, const QString &params) {
+            for (const auto &pair : params.split(',')) {
+                const auto trimmed = pair.trimmed();
+                const auto eqPos = trimmed.indexOf('=');
+                if (eqPos <= 0) continue;
+                const auto key = trimmed.left(eqPos).trimmed().toLower();
+                const auto value = trimmed.mid(eqPos + 1).trimmed();
+                if (!usableHeaderValue(value)) continue;
+                if (key == "hwid") device.hwid = value;
+                else if (key == "os") device.os = value;
+                else if (key == "osversion") device.osVersion = value;
+                else if (key == "model") device.model = value;
             }
-            if (str[idx] == '{') {
-                int endIdx = JsonEndIdx(str, idx);
-                if (endIdx == -1) return res;
-                res.append(str.mid(idx, endIdx-idx + 1));
-                idx = endIdx+1;
-                continue;
-            }
-            int nlineIdx = str.indexOf('\n', idx);
-            if (nlineIdx == -1) nlineIdx = sz;
-            res.append(str.mid(idx, nlineIdx-idx));
-            idx = nlineIdx+1;
         }
-        return res;
-    }
 
-    SingBoxSubType getSingBoxSubType(const QJsonDocument &doc) {
-        if (doc.isObject()) {
-            auto obj = doc.object();
-            bool hasInbound = obj.contains("inbounds");
-            bool hasOutbound = obj.contains("outbounds") || obj.contains("endpoints");
-            // if (hasInbound && hasOutbound) return SingBoxSubType::fullConfig;
-            if (hasOutbound) return SingBoxSubType::outboundInJson;
-            if (obj.contains("type")) return SingBoxSubType::outboundObject;
-            return SingBoxSubType::invalid;
+        QList<QPair<QByteArray, QByteArray>> identityHeaders(const RequestIdentity &identity) {
+            QList<QPair<QByteArray, QByteArray>> headers;
+            if (!identity.sendHwid) return headers;
+            const auto add = [&headers](const char *name, const QString &value) {
+                if (usableHeaderValue(value)) headers.append({name, value.toUtf8()});
+            };
+            add("x-hwid", identity.device.hwid);
+            add("x-device-os", identity.device.os);
+            add("x-ver-os", identity.device.osVersion);
+            add("x-device-model", identity.device.model);
+            return headers;
         }
-        if (doc.isArray() && !doc.array().empty()) {
-            auto arr = doc.array();
-            auto firstRaw = arr.first();
-            if (firstRaw.isObject()) {
-                auto obj = firstRaw.toObject();
-                if (obj.contains("type")) return SingBoxSubType::outboundJsonArray;
-            }
-            return SingBoxSubType::invalid;
-        }
-        return SingBoxSubType::invalid;
-    }
 
-    // Xray uses "protocol" instead of sing-box's "type" field on outbounds, so
-    // we can disambiguate by inspecting individual outbound objects rather than
-    // the wrapper.
-    XraySubType getXraySubType(const QJsonDocument &doc) {
-        if (doc.isObject()) {
-            auto obj = doc.object();
-            if (obj.contains("outbounds")) {
-                for (const auto &item : obj["outbounds"].toArray()) {
-                    if (item.isObject() && item.toObject().contains("protocol")) {
-                        return XraySubType::outboundInJson;
-                    }
+        QSsl::SslProtocol tlsProtocolOf(Configs::subTlsVersion version) {
+            switch (version) {
+                case Configs::subTlsVersion::tls12: return QSsl::TlsV1_2;
+                case Configs::subTlsVersion::tls13: return QSsl::TlsV1_3;
+                default: return QSsl::SecureProtocols;
+            }
+        }
+
+        bool looksLikeWebPage(const QByteArray &body) {
+            const auto text = scan::trim(scan::view(body));
+            return scan::startsWithNoCase(text, "<!doctype html") || scan::startsWithNoCase(text, "<html");
+        }
+
+        template <typename Visit>
+        void forEachProfile(const QList<int> &ids, Visit &&visit) {
+            for (qsizetype off = 0; off < ids.size(); off += Configs::BATCH_LIMIT_READ) {
+                for (const auto &ent : Configs::dataManager->profilesRepo->GetProfileBatch(ids.mid(off, Configs::BATCH_LIMIT_READ))) {
+                    if (ent != nullptr) visit(ent);
                 }
             }
-            if (obj.contains("protocol")) return XraySubType::outboundObject;
-            return XraySubType::invalid;
         }
-        if (doc.isArray() && !doc.array().empty()) {
-            auto first = doc.array().first();
-            if (first.isObject() && first.toObject().contains("protocol")) {
-                return XraySubType::outboundJsonArray;
-            }
-        }
-        return XraySubType::invalid;
-    }
 
-    // Convert a real Xray VLESS outbound (settings.vnext[0].address etc.) into
-    // the simplified shape Throne's xrayVless::ParseFromJson expects. Returns
-    // an empty object if the input doesn't have the expected structure.
-    QJsonObject normalizeXrayVlessForParse(const QJsonObject &out) {
-        if (out["protocol"].toString() != "vless") return {};
-        auto settings = out["settings"].toObject();
-        // Already in simplified form.
-        if (settings.contains("address") && !settings.contains("vnext")) return out;
-        auto vnext = settings["vnext"].toArray();
-        if (vnext.isEmpty()) return {};
-        auto first = vnext.first().toObject();
-        if (first.isEmpty()) return {};
-        auto users = first["users"].toArray();
-        if (users.isEmpty()) return {};
-        auto user = users.first().toObject();
-        QJsonObject simpleSettings;
-        simpleSettings["address"] = first["address"];
-        simpleSettings["port"] = first["port"];
-        simpleSettings["id"] = user["id"];
-        simpleSettings["encryption"] = user.contains("encryption") ? user["encryption"] : QJsonValue("none");
-        simpleSettings["flow"] = user["flow"];
-        QJsonObject normalized = out;
-        normalized["settings"] = simpleSettings;
-        return normalized;
-    }
-
-    std::shared_ptr<Configs::Profile> makeProfileForXrayOutbound(const QJsonObject &out) {
-        if (out.isEmpty()) return nullptr;
-        auto protocol = out["protocol"].toString();
-        // System protocols don't make sense as user profiles.
-        if (protocol == "freedom" || protocol == "blackhole" || protocol == "dns" || protocol == "loopback") {
-            return nullptr;
-        }
-        std::shared_ptr<Configs::Profile> ent;
-        if (protocol == "vless") {
-            if (auto normalized = normalizeXrayVlessForParse(out); !normalized.isEmpty()) {
-                ent = Configs::ProfilesRepo::NewProfile("xrayvless");
-                if (ent->XrayVLESS()->ParseFromJson(normalized)) return ent;
-            }
-        }
-        ent = Configs::ProfilesRepo::NewProfile("custom");
-        ent->Custom()->type = Configs::Custom::CustomXrayOutbound;
-        ent->Custom()->config = QJsonObject2QString(out, false);
-        if (auto tag = out["tag"].toString(); !tag.isEmpty()) ent->Custom()->name = tag;
-        return ent;
-    }
-
-    QString jsonScalarToString(const QJsonValue &value) {
-        if (value.isString()) return value.toString();
-        if (value.isDouble()) {
-            double d = value.toDouble();
-            qint64 i = static_cast<qint64>(d);
-            if (d == static_cast<double>(i)) return QString::number(i);
-            return QString::number(d, 'g', 15);
-        }
-        if (value.isBool()) return value.toBool() ? "true" : "false";
-        return {};
-    }
-
-    QJsonValue pickJsonValue(const QList<QJsonObject> &objects, const QStringList &keys) {
-        for (const auto &object : objects) {
-            if (object.isEmpty()) continue;
-            for (const auto &key : keys) {
-                auto value = object.value(key);
-                if (!value.isUndefined() && !value.isNull()) return value;
-            }
-        }
-        return {};
-    }
-
-    QString pickString(const QList<QJsonObject> &objects, const QStringList &keys) {
-        return jsonScalarToString(pickJsonValue(objects, keys)).trimmed();
-    }
-
-    int pickInt(const QList<QJsonObject> &objects, const QStringList &keys, int defaultValue = 0) {
-        auto value = pickJsonValue(objects, keys);
-        if (value.isDouble()) return value.toInt(defaultValue);
-        bool ok = false;
-        auto result = jsonScalarToString(value).toInt(&ok);
-        return ok ? result : defaultValue;
-    }
-
-    bool pickBool(const QList<QJsonObject> &objects, const QStringList &keys, bool defaultValue = false) {
-        auto value = pickJsonValue(objects, keys);
-        if (value.isBool()) return value.toBool(defaultValue);
-        auto str = jsonScalarToString(value).toLower();
-        if (str == "true" || str == "1") return true;
-        if (str == "false" || str == "0") return false;
-        return defaultValue;
-    }
-
-    QStringList pickStringList(const QList<QJsonObject> &objects, const QStringList &keys) {
-        auto value = pickJsonValue(objects, keys);
-        if (value.isArray()) {
-            QStringList result;
-            for (const auto &item : value.toArray()) {
-                auto text = jsonScalarToString(item).trimmed();
-                if (!text.isEmpty()) result << text;
+        // Auto selectors are local state, not servers the remote sent.
+        QList<int> withoutSelectors(const QList<int> &ids) {
+            const auto selectorIds = Configs::dataManager->profilesRepo->GetProfileIdsByType("autoselector");
+            const QSet<int> selectors(selectorIds.begin(), selectorIds.end());
+            QList<int> result;
+            for (int id : ids) {
+                if (!selectors.contains(id)) result << id;
             }
             return result;
         }
 
-        auto text = jsonScalarToString(value).trimmed();
-        if (text.isEmpty()) return {};
-        if (text.contains(",")) return SplitAndTrim(text, ",", false);
-        return {text};
-    }
-
-    QJsonObject jsonObjectFromValue(const QJsonValue &value) {
-        if (value.isObject()) return value.toObject();
-        auto text = value.toString().trimmed();
-        if (text.isEmpty()) return {};
-
-        QJsonParseError error;
-        auto doc = QJsonDocument::fromJson(text.toUtf8(), &error);
-        if (error.error != QJsonParseError::NoError || !doc.isObject()) return {};
-        return doc.object();
-    }
-
-    QByteArray decodeAmneziaVpnPayload(const QString &str) {
-        auto payload = str.trimmed();
-        if (payload.startsWith("vpn://", Qt::CaseInsensitive)) {
-            payload = payload.mid(QStringLiteral("vpn://").size());
-        }
-        auto decoded = DecodeB64IfValid(payload, QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
-        if (decoded.isEmpty()) return {};
-
-        auto uncompressed = qUncompress(decoded);
-        return uncompressed.isEmpty() ? decoded : uncompressed;
-    }
-
-    QJsonObject protocolConfigFromAmneziaContainer(const QJsonObject &container) {
-        auto awg = container.value("awg").toObject();
-        if (!awg.isEmpty()) return awg;
-
-        auto wireguard = container.value("wireguard").toObject();
-        if (!wireguard.isEmpty()) return wireguard;
-
-        for (auto it = container.constBegin(); it != container.constEnd(); ++it) {
-            if (!it.value().isObject()) continue;
-            auto object = it.value().toObject();
-            if (object.contains("last_config") || object.contains("client_priv_key") || object.contains("config")) {
-                return object;
-            }
-        }
-        return {};
-    }
-
-    QString bracketIpv6EndpointHost(const QString &host) {
-        if (host.contains(":") && !host.startsWith("[") && !host.endsWith("]")) {
-            return "[" + host + "]";
-        }
-        return host;
-    }
-
-    QStringList defaultWireGuardAllowedIps(const QString &address) {
-        bool hasIPv4 = false;
-        bool hasIPv6 = false;
-        for (auto item : address.split(",", Qt::SkipEmptyParts)) {
-            item = item.trimmed();
-            const auto slash = item.indexOf("/");
-            if (slash >= 0) item = item.left(slash);
-            if (IsIpAddressV4(item)) hasIPv4 = true;
-            if (IsIpAddressV6(item)) hasIPv6 = true;
-        }
-
-        QStringList allowedIps;
-        if (hasIPv4) allowedIps << "0.0.0.0/0";
-        if (hasIPv6) allowedIps << "::/0";
-        if (allowedIps.isEmpty()) allowedIps << "0.0.0.0/0" << "::/0";
-        return allowedIps;
-    }
-
-    QString makeWireGuardConfigFromAmneziaJson(
-        const QJsonObject &root,
-        const QJsonObject &protocolConfig,
-        const QJsonObject &clientConfig
-    ) {
-        const QList<QJsonObject> clientFirst{clientConfig, protocolConfig, root};
-        const QList<QJsonObject> protocolFirst{protocolConfig, clientConfig, root};
-
-        QString privateKey = pickString(clientFirst, {"client_priv_key", "private_key", "PrivateKey"});
-        QString address = pickString(clientFirst, {"client_ip", "address", "Address"});
-        QString serverPublicKey = pickString(clientFirst, {"server_pub_key", "public_key", "PublicKey"});
-        QString presharedKey = pickString(clientFirst, {"psk_key", "pre_shared_key", "PresharedKey", "PreSharedKey"});
-        QString mtu = pickString(clientFirst, {"mtu", "MTU"});
-        QString keepAlive = pickString(clientFirst, {"persistent_keep_alive", "persistent_keepalive", "PersistentKeepalive"});
-
-        QString host = pickString(clientFirst, {"hostName", "host_name", "server", "endpoint_host"});
-        QString port = pickString(clientFirst, {"port", "server_port"});
-        auto endpoint = pickString(clientFirst, {"Endpoint", "endpoint"});
-        if ((!endpoint.isEmpty()) && (host.isEmpty() || port.isEmpty())) {
-            auto endpointUrl = QUrl::fromUserInput(endpoint);
-            if (!endpointUrl.host().isEmpty()) host = endpointUrl.host();
-            if (endpointUrl.port() > 0) port = QString::number(endpointUrl.port());
-        }
-        if (host.isEmpty() || port.isEmpty()) return {};
-
-        QStringList lines;
-        auto appendLine = [&lines](const QString &key, const QString &value) {
-            if (!value.isEmpty()) lines << QString("%1 = %2").arg(key, value);
+        // BatchDeleteProfiles silently drops the running profile from the list it was handed (#1753).
+        struct DeleteOutcome {
+            bool ok = false;
+            QList<int> deleted;
+            QList<int> kept;
+            // The running profile this delete stopped (allow_stopping_active_profile).
+            std::shared_ptr<Configs::Profile> stopped;
+            QList<Configs::HopReference> clearedHops;
         };
 
-        lines << "[Interface]";
-        appendLine("PrivateKey", privateKey);
-        appendLine("Address", address);
-
-        QStringList dns;
-        auto dns1 = pickString(clientFirst, {"dns1"});
-        auto dns2 = pickString(clientFirst, {"dns2"});
-        if (!dns1.isEmpty()) dns << dns1;
-        if (!dns2.isEmpty()) dns << dns2;
-        if (!dns.isEmpty()) appendLine("DNS", dns.join(", "));
-
-        appendLine("MTU", mtu);
-        appendLine("Jc", pickString(protocolFirst, {"Jc", "jc"}));
-        appendLine("Jmin", pickString(protocolFirst, {"Jmin", "jmin"}));
-        appendLine("Jmax", pickString(protocolFirst, {"Jmax", "jmax"}));
-        appendLine("S1", pickString(protocolFirst, {"S1", "s1"}));
-        appendLine("S2", pickString(protocolFirst, {"S2", "s2"}));
-        appendLine("S3", pickString(protocolFirst, {"S3", "s3"}));
-        appendLine("S4", pickString(protocolFirst, {"S4", "s4"}));
-        appendLine("H1", pickString(protocolFirst, {"H1", "h1"}));
-        appendLine("H2", pickString(protocolFirst, {"H2", "h2"}));
-        appendLine("H3", pickString(protocolFirst, {"H3", "h3"}));
-        appendLine("H4", pickString(protocolFirst, {"H4", "h4"}));
-        appendLine("I1", pickString(protocolFirst, {"I1", "i1"}));
-        appendLine("I2", pickString(protocolFirst, {"I2", "i2"}));
-        appendLine("I3", pickString(protocolFirst, {"I3", "i3"}));
-        appendLine("I4", pickString(protocolFirst, {"I4", "i4"}));
-        appendLine("I5", pickString(protocolFirst, {"I5", "i5"}));
-        appendLine("HeaderProtectionKey", pickString(protocolFirst, {"HeaderProtectionKey", "header_protection_key", "hpk", "Hpk"}));
-        appendLine("ContentPaddingAddition", pickString(protocolFirst, {"ContentPaddingAddition", "content_padding_addition", "cpa", "Cpa"}));
-        appendLine("RekeyAfterTime", pickString(protocolFirst, {"RekeyAfterTime", "rekey_after_time"}));
-        appendLine("RekeyTimeout", pickString(protocolFirst, {"RekeyTimeout", "rekey_timeout"}));
-        appendLine("RejectAfterTime", pickString(protocolFirst, {"RejectAfterTime", "reject_after_time"}));
-        appendLine("KeepaliveTimeout", pickString(protocolFirst, {"KeepaliveTimeout", "keepalive_timeout"}));
-        appendLine("MaxHandshakeAttempts", pickString(protocolFirst, {"MaxHandshakeAttempts", "max_handshake_attempts"}));
-        appendLine("RandomTrailers", pickString(protocolFirst, {"RandomTrailers", "random_trailers"}));
-        appendLine("DisableCookies", pickString(protocolFirst, {"DisableCookies", "disable_cookies"}));
-
-        lines << "" << "[Peer]";
-        appendLine("PublicKey", serverPublicKey);
-        appendLine("PresharedKey", presharedKey);
-        appendLine("Endpoint", QString("%1:%2").arg(bracketIpv6EndpointHost(host), port));
-        appendLine("PersistentKeepalive", keepAlive);
-
-        auto allowedIps = pickStringList(clientFirst, {"allowed_ips", "AllowedIPs"});
-        if (allowedIps.isEmpty()) allowedIps = defaultWireGuardAllowedIps(address);
-        appendLine("AllowedIPs", allowedIps.join(", "));
-
-        return lines.join("\n");
-    }
-
-    void applyAmneziaOptions(
-        Configs::wireguard *wireguard,
-        const QJsonObject &root,
-        const QJsonObject &protocolConfig,
-        const QJsonObject &clientConfig
-    ) {
-        const QList<QJsonObject> objects{clientConfig, protocolConfig, root};
-        wireguard->enable_amnezia = true;
-
-        auto setInt = [&objects](int &target, const QStringList &keys) {
-            int value = pickInt(objects, keys, target);
-            if (value > 0) target = value;
-        };
-        auto setString = [&objects](QString &target, const QStringList &keys) {
-            auto value = pickString(objects, keys);
-            if (!value.isEmpty()) target = value;
-        };
-
-        setInt(wireguard->jc, {"Jc", "jc"});
-        setInt(wireguard->jmin, {"Jmin", "jmin"});
-        setInt(wireguard->jmax, {"Jmax", "jmax"});
-        setInt(wireguard->s1, {"S1", "s1"});
-        setInt(wireguard->s2, {"S2", "s2"});
-        setInt(wireguard->s3, {"S3", "s3"});
-        setInt(wireguard->s4, {"S4", "s4"});
-        setString(wireguard->h1, {"H1", "h1"});
-        setString(wireguard->h2, {"H2", "h2"});
-        setString(wireguard->h3, {"H3", "h3"});
-        setString(wireguard->h4, {"H4", "h4"});
-        setString(wireguard->i1, {"I1", "i1"});
-        setString(wireguard->i2, {"I2", "i2"});
-        setString(wireguard->i3, {"I3", "i3"});
-        setString(wireguard->i4, {"I4", "i4"});
-        setString(wireguard->i5, {"I5", "i5"});
-        setString(wireguard->header_protection_key, {"HeaderProtectionKey", "header_protection_key", "hpk", "Hpk"});
-        setString(wireguard->content_padding_addition, {"ContentPaddingAddition", "content_padding_addition", "cpa", "Cpa"});
-        setString(wireguard->rekey_after_time, {"RekeyAfterTime", "rekey_after_time"});
-        setString(wireguard->rekey_timeout, {"RekeyTimeout", "rekey_timeout"});
-        setString(wireguard->reject_after_time, {"RejectAfterTime", "reject_after_time"});
-        setString(wireguard->keepalive_timeout, {"KeepaliveTimeout", "keepalive_timeout"});
-        setString(wireguard->max_handshake_attempts, {"MaxHandshakeAttempts", "max_handshake_attempts"});
-        if (pickBool(objects, {"RandomTrailers", "random_trailers"}, false)) {
-            wireguard->random_trailers = true;
-        } else {
-            auto rtStr = pickString(objects, {"RandomTrailers", "random_trailers"}).trimmed();
-            if (rtStr == "1" || rtStr.compare("on", Qt::CaseInsensitive) == 0 || rtStr.compare("true", Qt::CaseInsensitive) == 0) {
-                wireguard->random_trailers = true;
+        DeleteOutcome deleteProfiles(QList<int> ids) {
+            DeleteOutcome outcome;
+            const QSet<int> requested(ids.begin(), ids.end());
+            const auto &settings = Configs::dataManager->settingsRepo;
+            const int startedId = Engine::Lifecycle::ResumeTargetId();
+            const auto running = settings->allow_stopping_active_profile && requested.contains(startedId)
+                                     ? Configs::dataManager->profilesRepo->GetProfile(startedId)
+                                     : nullptr;
+            outcome.ok = Configs::dataManager->profilesRepo->BatchDeleteProfiles(ids, settings->allow_stopping_active_profile, false, &outcome.clearedHops);
+            const QSet<int> deleted(ids.begin(), ids.end());
+            outcome.deleted = std::move(ids);
+            for (int id : requested) {
+                if (!deleted.contains(id)) outcome.kept << id;
             }
-        }
-        if (pickBool(objects, {"DisableCookies", "disable_cookies"}, false)) {
-            wireguard->disable_cookies = true;
-        }
-    }
-
-    std::shared_ptr<Configs::Profile> makeProfileFromAmneziaWireGuard(
-        const QJsonObject &root,
-        const QJsonObject &protocolConfig,
-        const QJsonObject &clientConfig
-    ) {
-        auto ent = Configs::ProfilesRepo::NewProfile("wireguard");
-        auto wireguard = ent->Wireguard();
-        if (!wireguard) return nullptr;
-
-        bool ok = false;
-        auto nativeConfig = clientConfig.value("config").toString();
-        if (nativeConfig.contains("[Interface]") && nativeConfig.contains("[Peer]")) {
-            ok = wireguard->ParseFromLink(nativeConfig);
+            if (outcome.ok && running != nullptr && deleted.contains(startedId)) outcome.stopped = running;
+            return outcome;
         }
 
-        if (!ok) {
-            auto generatedConfig = makeWireGuardConfigFromAmneziaJson(root, protocolConfig, clientConfig);
-            if (generatedConfig.isEmpty()) return nullptr;
-            ok = wireguard->ParseFromLink(generatedConfig);
-        }
-        if (!ok) return nullptr;
-
-        applyAmneziaOptions(wireguard, root, protocolConfig, clientConfig);
-
-        const QList<QJsonObject> nameObjects{root, clientConfig, protocolConfig};
-        auto name = pickString(nameObjects, {"name", "description", "displayName", "tag"});
-        if (!name.isEmpty()) wireguard->name = name;
-
-        return ent;
-    }
-
-    std::shared_ptr<Configs::Profile> makeProfileFromAmneziaConfig(const QJsonObject &root) {
-        auto containers = root.value("containers").toArray();
-        for (const auto &item : containers) {
-            if (!item.isObject()) continue;
-            auto container = item.toObject();
-            auto containerName = container.value("container").toString().toLower();
-            auto protocolConfig = protocolConfigFromAmneziaContainer(container);
-            if (protocolConfig.isEmpty()) continue;
-            if (!containerName.contains("awg") && !container.contains("awg") && !containerName.contains("amnezia-wireguard") && !containerName.contains("amnezia-awg")) continue;
-
-            auto clientConfig = jsonObjectFromValue(protocolConfig.value("last_config"));
-            if (clientConfig.isEmpty()) clientConfig = protocolConfig;
-
-            if (auto ent = makeProfileFromAmneziaWireGuard(root, protocolConfig, clientConfig); ent != nullptr) {
-                return ent;
+        // #2051: only an unambiguous successor takes over; with none or several, the profile stays stopped.
+        void reconnectSuccessor(const QList<int> &ids, const std::shared_ptr<Configs::Profile> &stopped) {
+            const auto name = stopped->outbound->name;
+            QList<int> matches;
+            if (!name.isEmpty()) {
+                forEachProfile(ids, [&](const std::shared_ptr<Configs::Profile> &ent) {
+                    if (ent->type == stopped->type && ent->outbound->name == name) matches << ent->id;
+                });
             }
-        }
-
-        auto protocolConfig = protocolConfigFromAmneziaContainer(root);
-        auto clientConfig = jsonObjectFromValue(protocolConfig.value("last_config"));
-        if (clientConfig.isEmpty()) clientConfig = protocolConfig;
-        if (!protocolConfig.isEmpty()) {
-            return makeProfileFromAmneziaWireGuard(root, protocolConfig, clientConfig);
-        }
-
-        return nullptr;
-    }
-
-    void RawUpdater::update(const QString &str, bool needParse, bool isBase64Decoded) {
-        const QString trimmedInput = str.trimmed();
-
-        if (trimmedInput.startsWith("vpn://", Qt::CaseInsensitive)) {
-            MW_show_log(">>>>>>>> " + QObject::tr("Detected Amnezia VPN key..."));
-            updateAmneziaVpnLink(trimmedInput);
-            return;
-        }
-
-        // Base64 encoded subscription
-        if (!isBase64Decoded) {
-            if (auto str2 = DecodeB64IfValid(trimmedInput); !str2.isEmpty()) {
-                update(str2, true, true);
+            const auto display = stopped->outbound->DisplayTypeAndName();
+            if (matches.size() != 1) {
+                MW_show_log(QObject::tr("%1 was removed by the update and stays stopped: no single profile with the same name replaces it.").arg(display));
                 return;
             }
+            MW_show_log(QObject::tr("%1 was replaced by the update; connecting to the profile with the same name.").arg(display));
+            Engine::EngineEvents::SubscriptionReplacedRunning(matches.first());
         }
 
-        std::shared_ptr<Configs::Profile> ent;
-
-        // Json
-        QJsonParseError error;
-        auto doc = QJsonDocument::fromJson(str.toUtf8(), &error);
-        if (error.error == QJsonParseError::NoError) {
-            if (doc.isObject()) {
-                if (auto e = makeProfileFromAmneziaConfig(doc.object()); e != nullptr) {
-                    updated_order += e;
-                    return;
-                }
-            }
-
-            // Xray (checked first since its outbounds are tagged with
-            // "protocol", which lets us cleanly disambiguate from sing-box
-            // configs that share the "outbounds" wrapper).
-            auto xrayType = getXraySubType(doc);
-            if (xrayType == XraySubType::outboundObject) {
-                if (auto e = makeProfileForXrayOutbound(doc.object()); e != nullptr) {
-                    updated_order += e;
-                }
+        void reconnectUpdated(int id) {
+            const auto &settings = Configs::dataManager->settingsRepo;
+            const auto ent = Configs::dataManager->profilesRepo->GetProfile(id);
+            if (ent == nullptr || Engine::Lifecycle::ResumeTargetId() != id || !Configs::RunningUsesProfile(id)) return;
+            const auto display = ent->outbound->DisplayTypeAndName();
+            if (!settings->allow_stopping_active_profile) {
+                MW_show_log(QObject::tr("%1 was changed by the update while running; the change applies on its next start.").arg(display));
                 return;
             }
-            if (xrayType == XraySubType::outboundInJson || xrayType == XraySubType::outboundJsonArray) {
-                updateXray(doc, xrayType);
-                return;
-            }
-
-            // SingBox
-            auto subType = getSingBoxSubType(doc);
-            if (subType == SingBoxSubType::fullConfig) {
-                ent = Configs::ProfilesRepo::NewProfile("custom");
-                ent->Custom()->type = Configs::Custom::CustomFullConfig;
-                ent->Custom()->config = str;
-                updated_order += ent;
-            } else if (subType == SingBoxSubType::outboundObject) {
-                ent = Configs::ProfilesRepo::NewProfile("custom");
-                ent->Custom()->type = Configs::Custom::CustomOutbound;
-                ent->Custom()->config = str;
-                updated_order += ent;
-            } else if (subType == SingBoxSubType::outboundInJson || subType == SingBoxSubType::outboundJsonArray) {
-                updateSingBox(doc, subType);
-                return;
-            }
-
-            // SIP008
-            if (str.contains("version") && str.contains("servers"))
-            {
-                updateSIP008(str);
-                return;
-            }
-
-            return;
+            MW_show_log(QObject::tr("%1 was changed by the update; reconnecting with its new settings.").arg(display));
+            // The replaced-running event only starts from idle, so stop first, as a delete of the running profile would.
+            Engine::Lifecycle::StopRunningProfile(false, true, false, false);
+            Engine::EngineEvents::SubscriptionReplacedRunning(id);
         }
 
-        // Clash
-        if (str.contains("proxies:")) {
-            updateClash(str);
-            return;
-        }
+        // Inserts in chunks; only per-profile digests survive a flush.
+        class ImportSink {
+        public:
+            ImportSink(int gid, ContentIndex *index) : gid(gid), index(index) {}
 
-        // Wireguard Config
-        if (str.contains("[Interface]") && str.contains("[Peer]"))
-        {
-            updateWireguardFileConfig(str);
-            return;
-        }
-
-        // Multi line
-        if (str.count("\n") > 0 && needParse) {
-            auto list = Disect(str);
-            for (const auto &str2: list) {
-                update(str2.trimmed(), false);
-            }
-            return;
-        }
-
-        // is comment or too short
-        if (str.startsWith("//") || str.startsWith("#") || str.length() < 2) {
-            return;
-        }
-
-        // Json base64 link format
-        if (str.startsWith("json://")) {
-            auto link = QUrl(str);
-            if (!link.isValid()) return;
-            auto dataBytes = DecodeB64IfValid(link.fragment().toUtf8(), QByteArray::Base64UrlEncoding);
-            if (dataBytes.isEmpty()) return;
-            auto data = QJsonDocument::fromJson(dataBytes).object();
-            if (data.isEmpty()) return;
-            if (data.contains("protocol")) {
-                ent = Configs::ProfilesRepo::NewProfile("xray" + data["protocol"].toString());
-            } else {
-                ent = data["type"].toString() == "hysteria2" ? Configs::ProfilesRepo::NewProfile("hysteria") : Configs::ProfilesRepo::NewProfile(data["type"].toString());
-            }
-            if (ent->outbound->invalid) return;
-            ent->outbound->ParseFromJson(data);
-        }
-
-        // Json
-        if (str.startsWith('{')) {
-            ent = Configs::ProfilesRepo::NewProfile("custom");
-            auto custom = ent->Custom();
-            auto obj = QString2QJsonObject(str);
-            if (obj.contains("outbounds")) {
-                custom->type = Configs::Custom::CustomFullConfig;
-                custom->config = str;
-            } else if (obj.contains("server")) {
-                custom->type = Configs::Custom::CustomOutbound;
-                custom->config = str;
-            } else {
-                return;
-            }
-        }
-
-        // SOCKS
-        if (str.startsWith("socks5://") || str.startsWith("socks4://") ||
-            str.startsWith("socks4a://") || str.startsWith("socks://")) {
-            ent = Configs::ProfilesRepo::NewProfile("socks");
-            auto ok = ent->Socks()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // HTTP
-        if (str.startsWith("http://") || str.startsWith("https://")) {
-            ent = Configs::ProfilesRepo::NewProfile("http");
-            auto ok = ent->Http()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // ShadowSocks
-        if (str.startsWith("ss://")) {
-            ent = Configs::ProfilesRepo::NewProfile("shadowsocks");
-            auto ok = ent->ShadowSocks()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // VMess
-        if (str.startsWith("vmess://")) {
-            ent = Configs::ProfilesRepo::NewProfile("vmess");
-            auto ok = ent->VMess()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // VLESS
-        if (str.startsWith("vless://")) {
-            if (Configs::useXrayVless(str)) {
-                ent = Configs::ProfilesRepo::NewProfile("xrayvless");
-                auto ok = ent->XrayVLESS()->ParseFromLink(str);
-                if (!ok) return;
-            } else {
-                ent = Configs::ProfilesRepo::NewProfile("vless");
-                auto ok = ent->VLESS()->ParseFromLink(str);
-                if (!ok) return;
-            }
-        }
-
-        // Trojan
-        if (str.startsWith("trojan://")) {
-            ent = Configs::ProfilesRepo::NewProfile("trojan");
-            auto ok = ent->Trojan()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // AnyTLS
-        if (str.startsWith("anytls://")) {
-            ent = Configs::ProfilesRepo::NewProfile("anytls");
-            auto ok = ent->AnyTLS()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // Hysteria
-        if (str.startsWith("hysteria://") || str.startsWith("hysteria2://") || str.startsWith("hy2://")) {
-            ent = Configs::ProfilesRepo::NewProfile("hysteria");
-            auto ok = ent->Hysteria()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // TUIC
-        if (str.startsWith("tuic://")) {
-            ent = Configs::ProfilesRepo::NewProfile("tuic");
-            auto ok = ent->TUIC()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // Juicity
-        if (str.startsWith("juicity://")) {
-            ent = Configs::ProfilesRepo::NewProfile("juicity");
-            auto ok = ent->Juicity()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // TrustTunnel
-        if (str.startsWith("tt://")) {
-            ent = Configs::ProfilesRepo::NewProfile("trusttunnel");
-            auto ok = ent->TrustTunnel()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // ShadowTLS
-        if (str.startsWith("shadowtls://")) {
-            ent = Configs::ProfilesRepo::NewProfile("shadowtls");
-            auto ok = ent->ShadowTLS()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // Wireguard
-        if (str.startsWith("wg://")) {
-            ent = Configs::ProfilesRepo::NewProfile("wireguard");
-            auto ok = ent->Wireguard()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // SSH
-        if (str.startsWith("ssh://")) {
-            ent = Configs::ProfilesRepo::NewProfile("ssh");
-            auto ok = ent->SSH()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        // Naive
-        if (str.startsWith("naive+https://") || str.startsWith("naive+quic://")) {
-            ent = Configs::ProfilesRepo::NewProfile("naive");
-            auto ok = ent->Naive()->ParseFromLink(str);
-            if (!ok) return;
-        }
-
-        if (ent == nullptr) return;
-
-        // End
-        updated_order += ent;
-    }
-
-    void RawUpdater::updateSingBox(const QJsonDocument &doc, SingBoxSubType type)
-    {
-        QJsonArray outbounds, endpoints;
-        if (type == SingBoxSubType::outboundInJson) {
-            auto json = doc.object();
-            outbounds = json["outbounds"].toArray();
-            endpoints = json["endpoints"].toArray();
-        } else if (type == SingBoxSubType::outboundJsonArray) {
-            outbounds = doc.array();
-        } else {
-            return;
-        }
-        QJsonArray items;
-        for (const auto& outbound : outbounds)
-        {
-            if (!outbound.isObject()) continue;
-            items.append(outbound.toObject());
-        }
-        for (const auto& endpoint : endpoints)
-        {
-            if (!endpoint.isObject()) continue;
-            items.append(endpoint.toObject());
-        }
-
-        for (const auto& o : items)
-        {
-            auto out = o.toObject();
-            if (out.isEmpty())
-            {
-                MW_show_log("invalid outbound of type: " + o.type());
-                continue;
-            }
-
-            std::shared_ptr<Configs::Profile> ent;
-
-            // SOCKS
-            if (out["type"] == "socks") {
-                ent = Configs::ProfilesRepo::NewProfile("socks");
-                auto ok = ent->Socks()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // HTTP
-            if (out["type"] == "http") {
-                ent = Configs::ProfilesRepo::NewProfile("http");
-                auto ok = ent->Http()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // ShadowSocks
-            if (out["type"] == "shadowsocks") {
-                ent = Configs::ProfilesRepo::NewProfile("shadowsocks");
-                auto ok = ent->ShadowSocks()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // VMess
-            if (out["type"] == "vmess") {
-                ent = Configs::ProfilesRepo::NewProfile("vmess");
-                auto ok = ent->VMess()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // VLESS
-            if (out["type"] == "vless") {
-                ent = Configs::ProfilesRepo::NewProfile("vless");
-                auto ok = ent->VLESS()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // Trojan
-            if (out["type"] == "trojan") {
-                ent = Configs::ProfilesRepo::NewProfile("trojan");
-                auto ok = ent->Trojan()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // AnyTLS
-            if (out["type"] == "anytls") {
-                ent = Configs::ProfilesRepo::NewProfile("anytls");
-                auto ok = ent->AnyTLS()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // Hysteria
-            if (out["type"] == "hysteria" || out["type"] == "hysteria2") {
-                ent = Configs::ProfilesRepo::NewProfile("hysteria");
-                auto ok = ent->Hysteria()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // TUIC
-            if (out["type"] == "tuic") {
-                ent = Configs::ProfilesRepo::NewProfile("tuic");
-                auto ok = ent->TUIC()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // Juicity
-            if (out["type"] == "juicity") {
-                ent = Configs::ProfilesRepo::NewProfile("juicity");
-                auto ok = ent->Juicity()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // TrustTunnel
-            if (out["type"] == "trusttunnel") {
-                ent = Configs::ProfilesRepo::NewProfile("trusttunnel");
-                auto ok = ent->TrustTunnel()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // ShadowTLS
-            if (out["type"] == "shadowtls") {
-                ent = Configs::ProfilesRepo::NewProfile("shadowtls");
-                auto ok = ent->ShadowTLS()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // Wireguard
-            if (out["type"] == "wireguard") {
-                ent = Configs::ProfilesRepo::NewProfile("wireguard");
-                auto ok = ent->Wireguard()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // SSH
-            if (out["type"] == "ssh") {
-                ent = Configs::ProfilesRepo::NewProfile("ssh");
-                auto ok = ent->SSH()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            // Naive
-            if (out["type"] == "naive") {
-                ent = Configs::ProfilesRepo::NewProfile("naive");
-                auto ok = ent->Naive()->ParseFromJson(out);
-                if (!ok) continue;
-            }
-
-            if (ent == nullptr) continue;
-
-            updated_order += ent;
-        }
-    }
-
-    void RawUpdater::updateXray(const QJsonDocument &doc, XraySubType type)
-    {
-        QJsonArray outbounds;
-        if (type == XraySubType::outboundInJson) {
-            outbounds = doc.object()["outbounds"].toArray();
-        } else if (type == XraySubType::outboundJsonArray) {
-            outbounds = doc.array();
-        } else {
-            return;
-        }
-        for (const auto &o : outbounds) {
-            if (!o.isObject()) continue;
-            if (auto e = makeProfileForXrayOutbound(o.toObject()); e != nullptr) {
-                updated_order += e;
-            }
-        }
-    }
-
-    void RawUpdater::updateClash(const QString& str)
-    {
-        try {
-            fkyaml::node node = fkyaml::node::deserialize(str.toStdString());
-            clash::Clash clash_config = node.get_value<clash::Clash>();
-    
-            for (const auto& out : clash_config.proxies)
-            {
-                std::shared_ptr<Configs::Profile> ent;
-    
-                // SOCKS
-                if (out.type == "socks5") {
-                    ent = Configs::ProfilesRepo::NewProfile("socks");
-                    auto ok = ent->Socks()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // HTTP
-                if (out.type == "http") {
-                    ent = Configs::ProfilesRepo::NewProfile("http");
-                    auto ok = ent->Http()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // ShadowSocks
-                if (out.type == "ss") {
-                    ent = Configs::ProfilesRepo::NewProfile("shadowsocks");
-                    auto ok = ent->ShadowSocks()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // VMess
-                if (out.type == "vmess") {
-                    ent = Configs::ProfilesRepo::NewProfile("vmess");
-                    auto ok = ent->VMess()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // VLESS
-                if (out.type == "vless") {
-                    if (out.network == "xhttp" || (!out.encryption.empty() && out.encryption != "none")) {
-                        ent = Configs::ProfilesRepo::NewProfile("xrayvless");
-                        auto ok = ent->XrayVLESS()->ParseFromClash(out);
-                        if (!ok) continue;
-                    } else {
-                        ent = Configs::ProfilesRepo::NewProfile("vless");
-                        auto ok = ent->VLESS()->ParseFromClash(out);
-                        if (!ok) continue;
+            // contentKey: ent's contentKeyOf when the caller already has it.
+            void add(std::shared_ptr<Configs::Profile> ent, QByteArray contentKey = {}) {
+                NewEntry entry;
+                entry.display = ent->outbound->DisplayTypeAndName();
+                if (index != nullptr) {
+                    entry.keys.content = contentKey.isEmpty() ? contentKeyOf(*ent) : std::move(contentKey);
+                    index->noteArrival(entry.keys.content);
+                    entry.contentKnown = index->knows(entry.keys.content);
+                    if (const auto oldId = index->claim(entry.keys.content)) {
+                        entry.id = *oldId;
+                        entry.reused = true;
+                        entries.append(std::move(entry));
+                        return;
                     }
+                    if (!entry.contentKnown) entry.keys.identity = identityKeyOf(*ent);
+                    entry.name = ent->outbound->name;
                 }
-    
-                // Trojan
-                if (out.type == "trojan") {
-                    ent = Configs::ProfilesRepo::NewProfile("trojan");
-                    auto ok = ent->Trojan()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // AnyTLS
-                if (out.type == "anytls") {
-                    ent = Configs::ProfilesRepo::NewProfile("anytls");
-                    auto ok = ent->AnyTLS()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // Hysteria
-                if (out.type == "hysteria" || out.type == "hysteria2") {
-                    ent = Configs::ProfilesRepo::NewProfile("hysteria");
-                    auto ok = ent->Hysteria()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // TUIC
-                if (out.type == "tuic") {
-                    ent = Configs::ProfilesRepo::NewProfile("tuic");
-                    auto ok = ent->TUIC()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                // SSH
-                if (out.type == "ssh") {
-                    ent = Configs::ProfilesRepo::NewProfile("ssh");
-                    auto ok = ent->SSH()->ParseFromClash(out);
-                    if (!ok) continue;
-                }
-    
-                if (ent == nullptr) continue;
-    
-                updated_order += ent;
+                entryIndex.append(entries.size());
+                entries.append(std::move(entry));
+                chunk.append(std::move(ent));
+                if (chunk.size() >= kInsertChunk) flush();
             }
-        } catch (const fkyaml::exception &ex) {
-            runOnUiThread([=] {
-                MessageBoxWarning("YAML Exception", ex.what());
+
+            void flush() {
+                if (chunk.isEmpty()) return;
+                if (Configs::dataManager->profilesRepo->AddProfileBatch(chunk, gid)) {
+                    for (qsizetype i = 0; i < chunk.size(); ++i) {
+                        entries[entryIndex[i]].id = chunk[i]->id;
+                        added << chunk[i]->id;
+                    }
+                    destination = chunk.first()->gid;
+                }
+                chunk.clear();
+                entryIndex.clear();
+            }
+
+            // Sorted here rather than queued, so the SubscriptionFinished redraw already shows the order.
+            void finish() {
+                flush();
+                const auto group = Configs::dataManager->groupsRepo->GetGroup(destination);
+                if (group != nullptr && group->Reposition(added)) Configs::dataManager->groupsRepo->Save(group);
+            }
+
+            // Rows that really reached the database: added, or reused from the group.
+            [[nodiscard]] int stored() const {
+                return static_cast<int>(std::count_if(entries.cbegin(), entries.cend(), [](const NewEntry &e) { return e.id >= 0; }));
+            }
+
+            [[nodiscard]] QList<int> storedIds() const {
+                QList<int> ids;
+                for (const auto &entry : entries) {
+                    if (entry.id >= 0) ids << entry.id;
+                }
+                return ids;
+            }
+
+            QList<NewEntry> entries;
+
+        private:
+            int gid;
+            int destination = -1;
+            QList<int> added;
+            ContentIndex *index;
+            QList<std::shared_ptr<Configs::Profile>> chunk;
+            QList<qsizetype> entryIndex;
+        };
+
+        ParseSink sinkFor(ImportSink &sink, ImportReport &report) {
+            ParseSink parseSink;
+            parseSink.profile = [&sink](std::shared_ptr<Configs::Profile> ent) { sink.add(std::move(ent)); };
+            parseSink.report = [&report](const ParseReport &item) { report.add(item); };
+            return parseSink;
+        }
+
+        // Whether the group's filters let ent in; a country an earlier IP test found for the same content (key) counts as known and is stamped on it.
+        bool admitted(const ImportFilter &filter, const QHash<QByteArray, QString> &verdicts, Configs::Profile &ent, const QByteArray &key) {
+            const auto country = key.isEmpty() ? QString() : verdicts.value(key);
+            if (filter.judge(ent, country) != ImportFilter::Verdict::Keep) return false;
+            if (!country.isEmpty()) ent.test_country = country;
+            return true;
+        }
+
+        struct ProbeCount {
+            int found = 0;
+            int kept = 0;
+        };
+
+        // A dry run, as the real parse inserts as it goes. Its diagnostics only matter when it finds nothing: otherwise the real parse repeats them.
+        ProbeCount probeDocument(const QByteArray &body, ImportReport &diagnostics, const ImportFilter &filter,
+                                 const QHash<QByteArray, QString> &verdicts) {
+            ProbeCount count;
+            ParseSink probe;
+            probe.profile = [&](const std::shared_ptr<Configs::Profile> &ent) {
+                ++count.found;
+                if (!filter.active() || admitted(filter, verdicts, *ent, verdicts.isEmpty() ? QByteArray() : contentKeyOf(*ent))) ++count.kept;
+            };
+            probe.report = [&diagnostics](const ParseReport &item) { diagnostics.add(item); };
+            ParseDocument(body, probe);
+            return count;
+        }
+
+        void logImportReport(const ImportReport &report) {
+            QString text = report.summary();
+            if (const auto details = report.details(); !details.isEmpty()) text += '\n' + details;
+            MW_show_log(text);
+        }
+
+        // Qt's HTTP error text embeds the request (or redirect) URL, and with it the subscription token.
+        QString withoutUrls(const QString &text, const QString &url) {
+            const auto hostOf = [](const QUrl &u) { return u.host().isEmpty() ? QString(QChar(0x2026)) : u.host(); };
+            const QUrl parsed(url);
+            QString redacted = text;
+            for (const auto &form : {url, parsed.toString(), parsed.toString(QUrl::FullyEncoded), parsed.toDisplayString()}) {
+                if (!form.isEmpty()) redacted.replace(form, hostOf(parsed));
+            }
+            static const QRegularExpression urlRe(R"([A-Za-z][A-Za-z0-9+.\-]*://[^\s"'<>]+)");
+            QString result;
+            qsizetype last = 0;
+            for (auto it = urlRe.globalMatch(redacted); it.hasNext();) {
+                const auto match = it.next();
+                result += QStringView(redacted).mid(last, match.capturedStart() - last);
+                result += hostOf(QUrl(match.captured()));
+                last = match.capturedEnd();
+            }
+            result += QStringView(redacted).mid(last);
+            return result;
+        }
+
+        QString fetchFailure(const QString &error) {
+            return QCoreApplication::translate("Validation", "Could not download the subscription: %1").arg(error);
+        }
+
+        QString groupUpdaterWebPageReason(const QByteArray &body) {
+            return looksLikeWebPage(body)
+                ? QCoreApplication::translate("Validation", "The server returned a web page instead of a subscription.")
+                : QString();
+        }
+
+        // Outcome errors reach the API, so they stay English.
+        UpdateOutcome groupUpdaterFailure(int gid, UpdateOutcome::Failure failure, const QString &error) {
+            UpdateOutcome outcome;
+            outcome.gid = gid;
+            outcome.failure = failure;
+            outcome.error = error;
+            return outcome;
+        }
+
+        UpdateOutcome groupUpdaterMissingGroup(int gid) {
+            return groupUpdaterFailure(gid, UpdateOutcome::Failure::NoGroup, QStringLiteral("The group no longer exists."));
+        }
+
+        QString groupUpdaterFetchError(const QString &reason) {
+            return QStringLiteral("Could not download the subscription: %1").arg(reason);
+        }
+
+        // Stays Internal when the job throws before replacing it.
+        std::shared_ptr<UpdateOutcome> groupUpdaterUnfinished(int gid, const QString &error) {
+            return std::make_shared<UpdateOutcome>(groupUpdaterFailure(gid, UpdateOutcome::Failure::Internal, error));
+        }
+
+        GroupUpdater::Finish groupUpdaterDeliver(const std::shared_ptr<UpdateOutcome> &outcome, const GroupUpdater::OutcomeFinish &done) {
+            if (done == nullptr) return nullptr;
+            return [outcome, done] { done(*outcome); };
+        }
+
+        QString reportTitle(GroupUpdater::Surface surface, const QString &groupName) {
+            return surface == GroupUpdater::Surface::Report
+                ? QCoreApplication::translate("Validation", "New subscription: %1").arg(groupName)
+                : QCoreApplication::translate("Validation", "Update of %1").arg(groupName);
+        }
+
+        HwidAnswer hwidAnswerOf(const HTTPResponse &resp) {
+            const auto flag = [&resp](const QString &name) {
+                return NetworkRequestHelper::GetHeader(resp.header, name).trimmed().compare(QLatin1String("true"), Qt::CaseInsensitive) == 0;
+            };
+            HwidAnswer answer;
+            answer.status = resp.status;
+            answer.active = flag(QStringLiteral("x-hwid-active"));
+            answer.notSupported = flag(QStringLiteral("x-hwid-not-supported"));
+            answer.limitReached = flag(QStringLiteral("x-hwid-max-devices-reached"));
+            answer.blocked = flag(QStringLiteral("x-hwid-blocked"));
+            // PasarGuard sends no x-hwid headers, only these 403 texts.
+            if (resp.status == 403) {
+                answer.notSupported = answer.notSupported || resp.data.contains("HWID header required");
+                answer.limitReached = answer.limitReached || resp.data.contains("Device limit reached");
+            }
+            return answer;
+        }
+
+        // RFC 6266: filename*=UTF-8''<percent-encoded> wins over filename="..." or a bare token.
+        QString dispositionName(const QString &header) {
+            QString plain;
+            QString extended;
+            // A quoted filename may hold a ';'.
+            QStringList parts(QString{});
+            bool quoted = false;
+            for (const QChar c : header) {
+                if (c == u'"') quoted = !quoted;
+                if (c == u';' && !quoted) parts.append(QString{});
+                else parts.last().append(c);
+            }
+            for (const auto &part : parts) {
+                const auto eq = part.indexOf('=');
+                if (eq < 0) continue;
+                const auto key = part.left(eq).trimmed().toLower();
+                auto value = part.mid(eq + 1).trimmed();
+                if (key == QLatin1String("filename*")) {
+                    if (const auto quote = value.indexOf(QLatin1String("''")); quote >= 0) extended = QUrl::fromPercentEncoding(value.mid(quote + 2).toLatin1());
+                } else if (key == QLatin1String("filename")) {
+                    if (value.size() >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.mid(1, value.size() - 2);
+                    plain = value;
+                }
+            }
+            auto name = extended.isEmpty() ? plain : extended;
+            // filename* must encode a '/', so a decoded one is part of the title (3x-ui path-escapes its profile title there).
+            if (extended.isEmpty()) name = name.mid(std::max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
+            name = name.trimmed();
+            for (const auto &extension : {".yaml", ".yml", ".json", ".txt", ".conf"}) {
+                if (name.endsWith(QLatin1String(extension), Qt::CaseInsensitive)) {
+                    name.chop(static_cast<qsizetype>(qstrlen(extension)));
+                    break;
+                }
+            }
+            name = name.trimmed();
+            static const QStringList generic = {"subscription", "sub", "config", "clash", "proxies", "profile", "profiles", "singbox", "sing-box"};
+            if (name.size() > 64 || generic.contains(name, Qt::CaseInsensitive)) return {};
+            return name;
+        }
+
+        // The body is the panel's placeholder or an error, so the group keeps its profiles.
+        UpdateOutcome hwidRefusal(const std::shared_ptr<Configs::Group> &group, bool sentHwid, const HwidAnswer &hwid,
+                                  const Configs::SubUserInfo &subInfo, GroupUpdater::Surface surface) {
+            const int gid = group->id;
+            auto outcome = groupUpdaterFailure(gid, UpdateOutcome::Failure::Fetch, {});
+            auto &report = outcome.report;
+            if (!sentHwid && hwid.required()) {
+                outcome.error = QStringLiteral("The server serves only apps that send their HWID; the group was left unchanged.");
+                report.addFatal(QCoreApplication::translate("Validation", "%1 serves its profiles only to apps that send this device's ID (HWID), so the group was left unchanged. Throne sends it only for the subscriptions you allow.").arg(group->name));
+                report.addAction(QCoreApplication::translate("Validation", "Send HWID for this subscription"), [gid, surface] {
+                    const auto target = Configs::dataManager->groupsRepo->GetGroup(gid);
+                    if (target == nullptr || target->archive) return;
+                    target->sub_options.send_hwid = Configs::sendHwid::on;
+                    if (!Configs::dataManager->groupsRepo->Save(target)) return;
+                    Engine::EngineEvents::GroupsChanged();
+                    updater()->RefreshGroup(gid, nullptr, surface);
+                });
+            } else if (hwid.limitReached) {
+                outcome.error = QStringLiteral("The subscription's device limit is reached; the group was left unchanged.");
+                report.addFatal(QCoreApplication::translate("Validation", "%1 refused this device because the subscription's device limit is reached, so the group was left unchanged. Remove a device in your provider's panel or bot, then update the group.").arg(group->name));
+            } else if (hwid.blocked) {
+                outcome.error = QStringLiteral("The server blocked this device; the group was left unchanged.");
+                report.addFatal(QCoreApplication::translate("Validation", "%1 blocked this device, so the group was left unchanged.").arg(group->name));
+            } else {
+                outcome.error = QStringLiteral("The server did not accept this device's HWID; the group was left unchanged.");
+                report.addFatal(QCoreApplication::translate("Validation", "%1 did not accept this device's ID (HWID), so the group was left unchanged.").arg(group->name));
+            }
+            if (subInfo.valid) {
+                if (!subInfo.announce.isEmpty()) report.addFatal(QObject::tr("Announcement from %1: %2").arg(group->name, subInfo.announce));
+                group->sub_info = subInfo;
+                group->info.clear();
+                Configs::dataManager->groupsRepo->Save(group);
+            }
+            logImportReport(report);
+            if (surface != GroupUpdater::Surface::Log) ShowImportReport(reportTitle(surface, group->name), report);
+            return outcome;
+        }
+
+        // A one-off download has no group to send the HWID for.
+        QString hwidImportRefusal(bool sentHwid, const HwidAnswer &hwid) {
+            if (!sentHwid && hwid.required()) {
+                return QCoreApplication::translate("Validation", "The server serves its profiles only to apps that send this device's ID (HWID). Add the URL as a subscription, then allow Send HWID for it.");
+            }
+            if (hwid.limitReached) return QCoreApplication::translate("Validation", "The server refused this device because the subscription's device limit is reached.");
+            if (hwid.blocked) return QCoreApplication::translate("Validation", "The server blocked this device.");
+            return QCoreApplication::translate("Validation", "The server did not accept this device's ID (HWID).");
+        }
+
+        // The documents name subscriptions they do not carry; one click adds them all.
+        void offerLinkedSubscriptions(ImportReport &report) {
+            const auto linked = report.linkedSubscriptions();
+            if (linked.isEmpty()) return;
+            report.addAction(QCoreApplication::translate("Validation", "Add %n linked subscription(s)", nullptr, static_cast<int>(linked.size())), [linked] {
+                for (const auto &subscription : linked) updater()->SubscribeUrl(subscription.url, nullptr, subscription.name);
             });
         }
-    }
 
-    void RawUpdater::updateAmneziaVpnLink(const QString& str)
-    {
-        auto payload = decodeAmneziaVpnPayload(str);
-        if (payload.isEmpty()) {
-            MW_show_log("<<<<<<<< " + QObject::tr("Amnezia VPN key decoding failed."));
-            return;
+        void reportDeleteFailure() {
+            PostNotice({NoticeLevel::Error, "Internal error", "DB Error when deleting profiles, data may be corrupted"});
         }
 
-        QJsonParseError error;
-        auto doc = QJsonDocument::fromJson(payload, &error);
-        if (error.error == QJsonParseError::NoError && doc.isObject()) {
-            if (auto ent = makeProfileFromAmneziaConfig(doc.object()); ent != nullptr) {
-                updated_order += ent;
-                MW_show_log("<<<<<<<< " + QObject::tr("Imported Amnezia VPN key as Amnezia-WG profile."));
-            } else {
-                MW_show_log("<<<<<<<< " + QObject::tr("Amnezia VPN key decoded, but no supported Amnezia-WG container was found."));
+        QString notice(const QStringList &names, const QString &prefix, const QString &action) {
+            if (names.size() >= 1000) return QStringLiteral("%1 %2 %3\n").arg(prefix, action).arg(names.size());
+            QString result;
+            for (const auto &name : names) {
+                result += prefix;
+                result += ' ';
+                result += name;
+                result += '\n';
             }
-            return;
+            return result;
         }
 
-        auto decodedText = QString::fromUtf8(payload);
-        if (decodedText.trimmed().startsWith("[Interface]") && decodedText.contains("[Peer]")) {
-            auto ent = Configs::ProfilesRepo::NewProfile("wireguard");
-            auto ok = ent->Wireguard()->ParseFromLink(decodedText);
-            if (!ok) {
-                MW_show_log("<<<<<<<< " + QObject::tr("Amnezia VPN key decoded, but WireGuard config parsing failed."));
-                return;
+        QString hopNotice(const QList<Configs::HopReference> &cleared) {
+            if (cleared.isEmpty()) return {};
+            QString text = "\n" + QObject::tr("These groups used a deleted profile as their front or landing proxy. It was removed from them, so they connect without it:");
+            for (const auto &ref : cleared) {
+                text += "\n" + (ref.role == Configs::HopRole::Front ? QObject::tr("%1 (front proxy)") : QObject::tr("%1 (landing proxy)")).arg(ref.groupName);
             }
-            updated_order += ent;
-            MW_show_log("<<<<<<<< " + QObject::tr("Imported Amnezia VPN key as WireGuard config."));
-            return;
+            return text;
         }
 
-        MW_show_log("<<<<<<<< " + QObject::tr("Amnezia VPN key is not a supported JSON or WireGuard config."));
-    }
+        QString groupLabel(int gid) {
+            const auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+            return group == nullptr ? Int2String(gid) : group->name;
+        }
 
-    void RawUpdater::updateWireguardFileConfig(const QString& str)
-    {
-        auto ent = Configs::ProfilesRepo::NewProfile("wireguard");
-        auto ok = ent->Wireguard()->ParseFromLink(str);
-        if (!ok) return;
-        updated_order += ent;
-    }
-
-    void RawUpdater::updateSIP008(const QString& str)
-    {
-        auto json = QString2QJsonObject(str);
-
-        for (const auto& o : json["servers"].toArray())
-        {
-            auto out = o.toObject();
-            if (out.isEmpty())
-            {
-                MW_show_log("invalid server object");
-                continue;
+        QString decodeHeaderValue(const QString &raw) {
+            QString str = raw.trimmed();
+            if (str.startsWith("base64:", Qt::CaseInsensitive)) {
+                QString payload = str.mid(7).trimmed();
+                if (payload.isEmpty()) return QString();
+                QByteArray decoded = QByteArray::fromBase64(payload.toUtf8(), 
+                    QByteArray::Base64UrlEncoding | QByteArray::AbortOnBase64DecodingErrors);
+                if (decoded.isEmpty()) {
+                    decoded = QByteArray::fromBase64(payload.toUtf8());
+                }
+                if (!decoded.isEmpty()) return QString::fromUtf8(decoded).trimmed();
+                return QString();
             }
-
-            auto ent = Configs::ProfilesRepo::NewProfile("shadowsocks");
-            auto ok = ent->ShadowSocks()->ParseFromSIP008(out);
-            if (!ok) continue;
-            updated_order += ent;
+            return str;
         }
-    }
 
-    // 在新的 thread 运行
-    void GroupUpdater::AsyncUpdate(const QString &str, int _sub_gid, const std::function<void()> &finish) {
-        auto content = str.trimmed();
-        bool asURL = false;
-        bool createNewGroup = false;
+        // profile-update-interval is in hours; h/d/s suffixes are tolerated.
+        int parseUpdateInterval(const QString &raw) {
+            QString s = raw.trimmed().remove('"').remove('\'').toLower();
+            qint64 unit = 3600;
+            if (s.endsWith('h')) {
+                s.chop(1);
+            } else if (s.endsWith('d')) {
+                s.chop(1);
+                unit = 86400;
+            } else if (s.endsWith('s')) {
+                s.chop(1);
+                unit = 1;
+            }
+            bool ok = false;
+            const qint64 value = s.trimmed().toLongLong(&ok);
+            if (!ok || value <= 0) return 0;
+            constexpr qint64 kMaxHours = 24 * 366;
+            return static_cast<int>(std::clamp<qint64>(std::min(value, kMaxHours * 3600) * unit / 3600, 1, kMaxHours));
+        }
 
-        if (_sub_gid < 0 && (content.startsWith("http://") || content.startsWith("https://"))) {
-            auto items = QStringList{
-                QObject::tr("Add profiles to this group"),
-                QObject::tr("Create new subscription group"),
-                QObject::tr("Import HTTP proxy profile"),
+        // The body's head for the leading `#key: value` scan, decoded first when the body is one base64 blob.
+        QByteArray metadataHead(const QByteArray &body) {
+            constexpr std::size_t kHeadChars = 16384;
+            const auto head = scan::trim(scan::view(body)).substr(0, kHeadChars);
+            QByteArray compact;
+            compact.reserve(static_cast<qsizetype>(head.size()));
+            for (const char c : head) {
+                if (!scan::isSpace(c)) compact.append(c);
+            }
+            if (compact.isEmpty() || !scan::looksLikeBase64(scan::view(compact))) {
+                return QByteArray(head.data(), static_cast<qsizetype>(head.size()));
+            }
+            compact.truncate(compact.size() & ~qsizetype(3));
+            return QByteArray::fromBase64(compact);
+        }
+
+        QSet<int> invalidProfiles(const QList<std::shared_ptr<Configs::Profile>> &profiles, bool &coreUnreachable) {
+            QSet<int> invalid;
+            QMutex invalidMutex;
+            std::atomic<bool> unreachable = false;
+            QThreadPool pool;
+            pool.setMaxThreadCount(kValidityCheckThreads);
+            for (const auto &ent : profiles) {
+                pool.start([&, ent] {
+                    if (unreachable.load()) return;
+                    bool failed = false;
+                    const bool valid = Configs::IsValid(ent, &failed);
+                    if (failed) {
+                        unreachable.store(true);
+                        return;
+                    }
+                    if (valid) return;
+                    QMutexLocker locker(&invalidMutex);
+                    invalid.insert(ent->id);
+                });
+            }
+            pool.waitForDone();
+            coreUnreachable = unreachable.load();
+            return invalid;
+        }
+
+        // Each profile is listed under the first enabled action that claims it.
+        DeleteOutcome removeFlagged(const QList<int> &ids, const Configs::SubscriptionOptions &options, QString &report) {
+            if (!options.remove_duplicates && !options.remove_insecure && !options.remove_invalid) return {true, {}, {}};
+            QList<std::shared_ptr<Configs::Profile>> profiles;
+            forEachProfile(ids, [&profiles](const std::shared_ptr<Configs::Profile> &ent) { profiles << ent; });
+
+            QSet<int> flagged;
+            QList<int> doomed;
+            QString sections;
+            const auto collect = [&](const QString &heading, const auto &matches) {
+                QStringList names;
+                for (const auto &ent : profiles) {
+                    if (flagged.contains(ent->id) || !matches(ent)) continue;
+                    flagged.insert(ent->id);
+                    doomed << ent->id;
+                    names << ent->outbound->DisplayTypeAndName();
+                }
+                if (!names.isEmpty()) sections += "\n" + heading.arg(names.size()) + "\n" + notice(names, "[-]", "removed");
             };
-            bool ok;
-            auto a = QInputDialog::getItem(nullptr,
-                                           QObject::tr("url detected"),
-                                           QObject::tr("%1\nHow to update?").arg(content),
-                                           items, 0, false, &ok);
-            if (!ok) return;
-            switch (items.indexOf(a)) {
-                case 1: createNewGroup = true;
-                case 0: asURL = true; break;
+
+            if (options.remove_duplicates) {
+                QList<std::shared_ptr<Configs::Profile>> uniq;
+                Configs::ProfileFilter::Uniq(profiles, uniq, false);
+                QSet<int> keep;
+                for (const auto &ent : uniq) keep.insert(ent->id);
+                collect(QObject::tr("Removed %1 duplicate profiles:"),
+                        [&keep](const std::shared_ptr<Configs::Profile> &ent) { return !keep.contains(ent->id); });
             }
+            if (options.remove_insecure) {
+                collect(QObject::tr("Removed %1 insecure profiles:"),
+                        [](const std::shared_ptr<Configs::Profile> &ent) { return ent->outbound->EffectiveSecurity().isInsecure(); });
+            }
+            if (options.remove_invalid) {
+                QList<std::shared_ptr<Configs::Profile>> unchecked;
+                for (const auto &ent : profiles) {
+                    if (!flagged.contains(ent->id)) unchecked << ent;
+                }
+                bool coreUnreachable = false;
+                const auto invalid = invalidProfiles(unchecked, coreUnreachable);
+                // Every check fails while the core is down: deleting on that verdict would empty the group.
+                if (coreUnreachable) {
+                    MW_show_log(QObject::tr("Skipped removing invalid profiles: the core is unreachable."));
+                } else {
+                    collect(QObject::tr("Removed %1 invalid profiles:"),
+                            [&invalid](const std::shared_ptr<Configs::Profile> &ent) { return invalid.contains(ent->id); });
+                }
+            }
+
+            if (doomed.isEmpty()) return {true, {}, {}};
+            const auto outcome = deleteProfiles(doomed);
+            if (!outcome.ok) {
+                reportDeleteFailure();
+            }
+            report += sections;
+            if (!outcome.kept.isEmpty()) report += "\n" + QObject::tr("The running profile was kept.");
+            report += hopNotice(outcome.clearedHops);
+            return outcome;
         }
 
-        runOnNewThread([=,this] {
-            auto gid = _sub_gid;
-            if (createNewGroup) {
-                auto group = Configs::GroupsRepo::NewGroup();
-                group->name = QUrl(str).host();
-                group->url = str;
-                Configs::dataManager->groupsRepo->AddGroup(group);
-                gid = group->id;
-                MW_dialog_message(MwMessage::SubscriptionNewGroup, {});
+        QList<int> removeUnavailableAndSort(const std::shared_ptr<Configs::Group> &group, const Configs::SubscriptionOptions &options,
+                                            qint64 testedSince, QString &report) {
+            QList<int> deleted;
+            if (options.remove_unavailable) {
+                QList<int> doomed;
+                QStringList names;
+                forEachProfile(withoutSelectors(group->Profiles()), [&](const std::shared_ptr<Configs::Profile> &ent) {
+                    // Only this test's failures: an aborted test leaves the earlier result in place.
+                    if (!ent->IsUnavailable() || ent->latency_at < testedSince) return;
+                    doomed << ent->id;
+                    names << ent->outbound->DisplayTypeAndName();
+                });
+                if (!doomed.isEmpty()) {
+                    const auto outcome = deleteProfiles(doomed);
+                    if (!outcome.ok) {
+                        reportDeleteFailure();
+                    }
+                    deleted = outcome.deleted;
+                    report += "\n" + QObject::tr("Removed %1 unavailable profiles:").arg(names.size()) + "\n" + notice(names, "[-]", "removed");
+                    if (!outcome.kept.isEmpty()) report += "\n" + QObject::tr("The running profile was kept.");
+                    report += hopNotice(outcome.clearedHops);
+                }
             }
-            Update(str, gid, asURL);
-            emit asyncUpdateCallback(gid);
-            if (finish != nullptr) finish();
-        });
+            if (options.sort_by_latency) {
+                group->SortProfiles({GroupSortMethod::ByLatency, false});
+                Configs::dataManager->groupsRepo->Save(group);
+            }
+            return deleted;
+        }
+
+        struct CountryOutcome {
+            bool ok = true;
+            // Members with no known exit country; never removed, as a failed test is no verdict.
+            QList<int> untested;
+            QList<int> deleted;
+            QList<int> kept;
+            std::shared_ptr<Configs::Profile> stopped;
+        };
+
+        // Removes the members the country rules refuse, unless some still await their test and this is not the final pass.
+        // A refused verdict is remembered only once its profile goes, so a refresh drops that content before it is imported.
+        CountryOutcome applyCountryRules(const std::shared_ptr<Configs::Group> &group, const CountryRules &rules,
+                                         QHash<QByteArray, QString> &verdicts, bool final, QString &report) {
+            CountryOutcome outcome;
+            QList<int> refused;
+            QStringList refusedNames;
+            QList<std::pair<QByteArray, QString>> refusedVerdicts;
+            int accepted = 0;
+            forEachProfile(withoutSelectors(group->Profiles()), [&](const std::shared_ptr<Configs::Profile> &ent) {
+                const auto country = ent->test_country.trimmed().toUpper();
+                if (country.isEmpty()) {
+                    outcome.untested << ent->id;
+                    return;
+                }
+                if (rules.accepts(country)) {
+                    ++accepted;
+                    verdicts.insert(contentKeyOf(*ent), country);
+                    return;
+                }
+                refused << ent->id;
+                refusedNames << ent->outbound->DisplayTypeAndName();
+                refusedVerdicts.append({contentKeyOf(*ent), country});
+            });
+
+            const bool decide = !refused.isEmpty() && (final || outcome.untested.isEmpty());
+            // Like a fetch the filters would empty: rules that accept none of the tested profiles are likelier wrong than meant.
+            if (decide && accepted == 0) {
+                report += "\n" + QObject::tr("The country rules accept none of the %1 tested profiles, so none were removed.").arg(refused.size());
+            } else if (decide) {
+                const auto deleted = deleteProfiles(refused);
+                if (!deleted.ok) {
+                    reportDeleteFailure();
+                    outcome.ok = false;
+                }
+                outcome.deleted = deleted.deleted;
+                outcome.kept = deleted.kept;
+                outcome.stopped = deleted.stopped;
+                for (const auto &[key, country] : refusedVerdicts) verdicts.insert(key, country);
+                report += "\n" + QObject::tr("Removed %1 profiles outside the country rules:").arg(refusedNames.size()) + "\n" + notice(refusedNames, "[-]", "removed");
+                if (!deleted.kept.isEmpty()) report += "\n" + QObject::tr("The running profile was kept.");
+                report += hopNotice(deleted.clearedHops);
+            }
+            Configs::dataManager->groupsRepo->SetCountryVerdicts(group->id, verdicts);
+            return outcome;
+        }
+    } // namespace
+
+    AutoUpdatePlan ResolveAutoUpdate(const Configs::Group &group) {
+        const auto &settings = Configs::dataManager->settingsRepo;
+        if (group.url.isEmpty() || group.archive || group.skip_auto_update) return {};
+        const auto &options = group.sub_options;
+        // A group's own choices stand alone; inherited ones follow the global switch.
+        const bool globalOn = settings->sub_auto_update >= 30;
+        if (options.respect_server_interval.value_or(globalOn && settings->sub_respect_server_interval) &&
+            group.sub_info.server_interval > 0) {
+            return {static_cast<qint64>(group.sub_info.server_interval) * 3600, AutoUpdatePlan::Source::server};
+        }
+        if (options.update_interval > 0) {
+            return {static_cast<qint64>(std::max(options.update_interval, 30)) * 60, AutoUpdatePlan::Source::group};
+        }
+        if (!globalOn) return {};
+        return {static_cast<qint64>(settings->sub_auto_update) * 60, AutoUpdatePlan::Source::global};
     }
 
-    void GroupUpdater::Update(const QString &_str, int _sub_gid, bool _not_sub_as_url) {
-        // 创建 rawUpdater
-        Configs::dataManager->settingsRepo->imported_count = 0;
-        auto rawUpdater = std::make_unique<RawUpdater>();
-        rawUpdater->gid_add_to = _sub_gid;
+    RequestIdentity ResolveIdentity(const Configs::Group *group) {
+        const auto &settings = Configs::dataManager->settingsRepo;
+        RequestIdentity identity;
+        identity.userAgent = settings->GetUserAgent();
+        identity.sendHwid = settings->sub_send_hwid;
+        identity.device = GetDeviceDetails();
+        applyCustomHwidParams(identity.device, settings->sub_custom_hwid_params);
+        identity.tlsVersion = static_cast<Configs::subTlsVersion>(
+            std::clamp(settings->sub_tls_version, 0, static_cast<int>(Configs::subTlsVersion::tls13)));
+        identity.httpVersion = static_cast<Configs::subHttpVersion>(
+            std::clamp(settings->sub_http_version, 0, static_cast<int>(Configs::subHttpVersion::http11)));
+        if (group == nullptr) return identity;
 
-        // 准备
-        QString sub_user_info;
-        bool asURL = _sub_gid >= 0 || _not_sub_as_url; // 把 _str 当作 url 处理（下载内容）
-        auto content = _str.trimmed();
-        auto group = Configs::dataManager->groupsRepo->GetGroup(_sub_gid);
-        if (group != nullptr && group->archive) return;
+        const auto &options = group->sub_options;
+        if (usableHeaderValue(options.user_agent)) identity.userAgent = options.user_agent;
+        identity.tlsVersion = options.tls_version.value_or(identity.tlsVersion);
+        identity.httpVersion = options.http_version.value_or(identity.httpVersion);
+        if (options.send_hwid != Configs::sendHwid::keepDefault) identity.sendHwid = options.send_hwid == Configs::sendHwid::on;
+        const auto take = [](QString &field, const QString &value) {
+            if (usableHeaderValue(value)) field = value;
+        };
+        take(identity.device.hwid, options.hwid);
+        take(identity.device.os, options.hwid_os);
+        take(identity.device.osVersion, options.hwid_os_version);
+        take(identity.device.model, options.hwid_model);
+        return identity;
+    }
 
-        // 网络请求
-        if (asURL) {
-            auto groupName = group == nullptr ? content : group->name;
-            MW_show_log(">>>>>>>> " + QObject::tr("Requesting subscription: %1").arg(groupName));
+    GroupUpdater *updater() {
+        static auto *instance = new GroupUpdater;
+        return instance;
+    }
 
-            auto resp = NetworkRequestHelper::HttpGet(content, Configs::dataManager->settingsRepo->sub_send_hwid);
-            if (!resp.error.isEmpty()) {
-                MW_show_log("<<<<<<<< " + QObject::tr("Requesting subscription %1 error: %2").arg(groupName, resp.error + "\n" + resp.data));
+    void GroupUpdater::SetUrlTester(UrlTester tester) {
+        QMutexLocker locker(&mutex);
+        urlTester = std::move(tester);
+    }
+
+    void GroupUpdater::SetCountryTester(UrlTester tester) {
+        QMutexLocker locker(&mutex);
+        countryTester = std::move(tester);
+    }
+
+    void GroupUpdater::RefreshGroup(int gid, const Finish &finish, bool showDiff) {
+        RefreshGroup(gid, finish, showDiff ? Surface::Diff : Surface::Log);
+    }
+
+    void GroupUpdater::RefreshGroup(int gid, const Finish &finish, Surface surface) {
+        QMutexLocker locker(&mutex);
+        if (pending.contains(gid)) {
+            locker.unlock();
+            MW_show_log(QObject::tr("Subscription update already queued: %1").arg(groupLabel(gid)));
+            if (finish != nullptr) finish();
+            return;
+        }
+        pending.insert(gid);
+        enqueueLocked(refreshJob(gid, false, surface, finish));
+    }
+
+    void GroupUpdater::RefreshWithOutcome(int gid, Surface surface, const OutcomeFinish &done) {
+        // Refused here: drain only clears pending for a gid >= 0, so such a job would never end.
+        if (gid < 0) {
+            if (done != nullptr) done(groupUpdaterMissingGroup(gid));
+            return;
+        }
+        QMutexLocker locker(&mutex);
+        if (done != nullptr) waiters[gid].append(done);
+        if (pending.contains(gid)) return;
+        pending.insert(gid);
+        enqueueLocked(refreshJob(gid, false, surface, nullptr));
+    }
+
+    bool GroupUpdater::IsBusy(int gid) {
+        QMutexLocker locker(&mutex);
+        return pending.contains(gid);
+    }
+
+    bool GroupUpdater::IsIdle() {
+        QMutexLocker locker(&mutex);
+        return !running && queue.isEmpty();
+    }
+
+    void GroupUpdater::RefreshAll(bool onlyAllowed) {
+        QMutexLocker locker(&mutex);
+        if (pendingBatch > 0) {
+            locker.unlock();
+            MW_show_log("The last subscription update has not exited.");
+            return;
+        }
+        for (const int gid : Configs::dataManager->groupsRepo->GetGroupsTabOrder()) {
+            const auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+            if (group == nullptr || group->url.isEmpty() || group->archive || (onlyAllowed && group->skip_auto_update)) continue;
+            if (pending.contains(gid)) continue;
+            pending.insert(gid);
+            ++pendingBatch;
+            enqueueLocked(refreshJob(gid, true, Surface::Log, nullptr));
+        }
+    }
+
+    qint64 GroupUpdater::autoUpdateDue(const Configs::Group &group, qint64 interval) const {
+        // A failed attempt waits the interval too, so a dead URL is not re-fetched on every poll.
+        const qint64 last = std::max(group.sub_last_update, autoAttempts.value(group.id, 0));
+        return last <= 0 ? 0 : last + interval;
+    }
+
+    void GroupUpdater::CheckAutoUpdate() {
+        const qint64 now = QDateTime::currentSecsSinceEpoch();
+        for (const int gid : Configs::dataManager->groupsRepo->GetGroupsTabOrder()) {
+            const auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+            if (group == nullptr) continue;
+            const auto plan = ResolveAutoUpdate(*group);
+            if (plan.interval <= 0 || autoUpdateDue(*group, plan.interval) > now) continue;
+            autoAttempts[gid] = now;
+            RefreshGroup(gid, nullptr, false);
+        }
+    }
+
+    qint64 GroupUpdater::NextAutoUpdate() const {
+        qint64 next = -1;
+        for (const int gid : Configs::dataManager->groupsRepo->GetGroupsTabOrder()) {
+            const auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+            if (group == nullptr) continue;
+            const auto plan = ResolveAutoUpdate(*group);
+            if (plan.interval <= 0) continue;
+            const qint64 due = autoUpdateDue(*group, plan.interval);
+            if (next < 0 || due < next) next = due;
+        }
+        return next;
+    }
+
+    void GroupUpdater::SubscribeUrl(const QString &url, const Finish &finish, const QString &name) {
+        const auto content = url.trimmed();
+        enqueue({-1, false, [=, this] {
+            auto group = Configs::GroupsRepo::NewGroup();
+            group->name = name.trimmed().isEmpty() ? QUrl(content).host() : name.trimmed();
+            group->url = content;
+            // Stored before the download: a failed one is fixed through the group's own TLS, HTTP and User Agent settings.
+            Configs::dataManager->groupsRepo->AddGroup(group);
+            Engine::EngineEvents::SubscriptionNewGroup(group->id);
+            refresh(group->id, Surface::Report);
+            emit asyncUpdateCallback(group->id);
+        }, finish});
+    }
+
+    void GroupUpdater::ImportUrl(const QString &url, const Finish &finish) {
+        const auto content = url.trimmed();
+        enqueue({-1, false, [=, this] {
+            QByteArray body;
+            Configs::SubUserInfo subInfo;
+            QString error;
+            FetchAnswer answer;
+            const auto identity = ResolveIdentity(nullptr);
+            const bool fetched = fetch(content, QUrl(content).host(), identity, body, subInfo, &error, &answer);
+            if (fetched && !answer.hwid.refused()) {
+                const auto emptyReason = groupUpdaterWebPageReason(body);
+                importDocuments(-1, {std::move(body)}, emptyReason);
+            } else {
+                ImportReport report;
+                report.addFatal(answer.hwid.refused() ? hwidImportRefusal(identity.sendHwid, answer.hwid) : fetchFailure(error));
+                logImportReport(report);
+                ShowImportReport(QCoreApplication::translate("Validation", "Import"), report);
+            }
+            emit asyncUpdateCallback(-1);
+        }, finish});
+    }
+
+    void GroupUpdater::ImportText(const QString &text, int gid, const Finish &finish) {
+        QByteArray body = text.toUtf8();
+        enqueue({-1, false, [=, this]() mutable {
+            importDocuments(gid, {std::move(body)});
+            emit asyncUpdateCallback(gid);
+        }, finish});
+    }
+
+    void GroupUpdater::ImportFiles(const QList<ImportFile> &files, const Finish &finish) {
+        if (files.isEmpty()) return;
+        QList<QByteArray> documents;
+        QStringList names;
+        for (const auto &file : files) {
+            documents << file.text.trimmed().toUtf8();
+            names << file.name.trimmed();
+        }
+        enqueue({-1, false, [=, this]() mutable {
+            importDocuments(-1, std::move(documents), {}, false, names);
+            emit asyncUpdateCallback(-1);
+        }, finish});
+    }
+
+    void GroupUpdater::ImportTextTo(int gid, const QString &text, const OutcomeFinish &done) {
+        QByteArray body = text.toUtf8();
+        const auto outcome = groupUpdaterUnfinished(gid, QStringLiteral("The import failed unexpectedly."));
+        enqueue({-1, false, [=, this]() mutable {
+            *outcome = Configs::dataManager->groupsRepo->GetGroup(gid) == nullptr
+                ? groupUpdaterMissingGroup(gid)
+                : importDocuments(gid, {std::move(body)}, {}, true);
+            emit asyncUpdateCallback(gid);
+        }, groupUpdaterDeliver(outcome, done)});
+    }
+
+    void GroupUpdater::ImportUrlTo(int gid, const QString &url, const OutcomeFinish &done) {
+        const auto content = url.trimmed();
+        const auto outcome = groupUpdaterUnfinished(gid, QStringLiteral("The import failed unexpectedly."));
+        enqueue({-1, false, [=, this] {
+            if (Configs::dataManager->groupsRepo->GetGroup(gid) == nullptr) {
+                *outcome = groupUpdaterMissingGroup(gid);
                 return;
             }
+            QByteArray body;
+            Configs::SubUserInfo subInfo;
+            QString error;
+            FetchAnswer answer;
+            const auto identity = ResolveIdentity(nullptr);
+            const bool fetched = fetch(content, QUrl(content).host(), identity, body, subInfo, &error, &answer);
+            if (answer.hwid.refused()) {
+                const auto reason = hwidImportRefusal(identity.sendHwid, answer.hwid);
+                MW_show_log(reason);
+                *outcome = groupUpdaterFailure(gid, UpdateOutcome::Failure::Fetch, QStringLiteral("The server refused to serve this device (HWID); nothing was imported."));
+                outcome->report.addFatal(reason);
+            } else if (fetched) {
+                const auto emptyReason = groupUpdaterWebPageReason(body);
+                *outcome = importDocuments(gid, {std::move(body)}, emptyReason, true);
+            } else {
+                *outcome = groupUpdaterFailure(gid, UpdateOutcome::Failure::Fetch, groupUpdaterFetchError(error));
+                outcome->report.addFatal(fetchFailure(error));
+            }
+            emit asyncUpdateCallback(gid);
+        }, groupUpdaterDeliver(outcome, done)});
+    }
 
-            content = resp.data;
-            sub_user_info = NetworkRequestHelper::GetHeader(resp.header, "Subscription-UserInfo");
+    void GroupUpdater::CloneProfiles(const QList<int> &ids, const Finish &finish) {
+        // A direct copy, not a link round trip: links refuse the types whose state only means something here.
+        struct CloneSource {
+            QString type;
+            QString name;
+            QJsonObject outbound;
+            Configs::EndpointSource endpoint;
+            QString display;
+        };
+        QList<CloneSource> sources;
+        for (const auto &ent : Configs::dataManager->profilesRepo->GetProfileBatch(ids)) {
+            if (ent == nullptr || ent->outbound == nullptr) continue;
+            sources.append({ent->type, ent->name, ent->outbound->ExportToJson(), ent->endpoint, ent->outbound->DisplayTypeAndName()});
+        }
+        enqueue({-1, false, [=, this] {
+            auto &settings = Configs::dataManager->settingsRepo;
+            settings->imported_count = 0;
+            ImportSink sink(-1, nullptr);
+            for (const auto &source : sources) {
+                auto clone = Configs::ProfilesRepo::NewProfile(source.type);
+                if (clone->outbound == nullptr || clone->outbound->invalid || !clone->outbound->ParseFromJson(source.outbound)) {
+                    MW_show_log(QCoreApplication::translate("Validation", "Could not copy %1.").arg(source.display));
+                    continue;
+                }
+                clone->name = source.name;
+                clone->endpoint = source.endpoint;
+                sink.add(std::move(clone));
+            }
+            sink.finish();
+            const int count = sink.stored();
+            settings->imported_count = count;
+            Engine::EngineEvents::SubscriptionFinished(count, false);
+            emit asyncUpdateCallback(-1);
+        }, finish});
+    }
 
-            MW_show_log("<<<<<<<< " + QObject::tr("Subscription request fininshed: %1").arg(groupName));
+    GroupUpdater::Job GroupUpdater::refreshJob(int gid, bool batch, Surface surface, const Finish &finish) {
+        const auto outcome = groupUpdaterUnfinished(gid, QStringLiteral("The update failed unexpectedly."));
+        return {gid, batch, [=, this] {
+            *outcome = refresh(gid, surface);
+            emit asyncUpdateCallback(gid);
+        }, finish, outcome};
+    }
+
+    void GroupUpdater::enqueue(Job job) {
+        QMutexLocker locker(&mutex);
+        enqueueLocked(std::move(job));
+    }
+
+    void GroupUpdater::enqueueLocked(Job job) {
+        queue.append(std::move(job));
+        if (running) return;
+        running = true;
+        runOnNewThread([this] { drain(); });
+    }
+
+    void GroupUpdater::drain() {
+        for (;;) {
+            Job job;
+            {
+                QMutexLocker locker(&mutex);
+                if (queue.isEmpty()) {
+                    running = false;
+                    return;
+                }
+                job = queue.takeFirst();
+            }
+            const auto guarded = [](const std::function<void()> &step) {
+                try {
+                    step();
+                } catch (const std::exception &ex) {
+                    MW_show_log(QString("Subscription task failed: %1").arg(ex.what()));
+                } catch (...) {
+                    MW_show_log("Subscription task failed.");
+                }
+            };
+            guarded(job.run);
+            // The UI clears its "updating" state in finish, so it must run even after a throw.
+            if (job.finish != nullptr) guarded(job.finish);
+            QList<OutcomeFinish> waiting;
+            {
+                QMutexLocker locker(&mutex);
+                if (job.gid >= 0) {
+                    pending.remove(job.gid);
+                    // Taken with the pending mark: a later RefreshWithOutcome queues a new job instead of joining this one.
+                    waiting = waiters.take(job.gid);
+                }
+                if (job.batch) --pendingBatch;
+            }
+            for (const auto &done : waiting) guarded([&] { done(*job.outcome); });
+        }
+    }
+
+    bool GroupUpdater::fetch(const QString &url, const QString &name, const RequestIdentity &identity, QByteArray &body,
+                             Configs::SubUserInfo &subInfo, QString *error, FetchAnswer *answer) {
+        MW_show_log(">>>>>>>> " + QObject::tr("Requesting subscription: %1").arg(name));
+        HttpGetOptions options;
+        options.maxBytes = kMaxSubscriptionBytes;
+        options.userAgent = identity.userAgent;
+        options.headers = identityHeaders(identity);
+        options.tlsProtocol = tlsProtocolOf(identity.tlsVersion);
+        options.http2 = identity.httpVersion != Configs::subHttpVersion::http11;
+        auto resp = NetworkRequestHelper::HttpGet(url, options);
+        if (answer != nullptr) answer->hwid = hwidAnswerOf(resp);
+        if (!resp.error.isEmpty()) {
+            const auto reason = withoutUrls(resp.error, url);
+            MW_show_log("<<<<<<<< " + QObject::tr("Requesting subscription %1 error: %2").arg(name, reason + "\n" + withoutUrls(QString::fromUtf8(resp.data), url)));
+            if (error != nullptr) *error = reason;
+            return false;
+        }
+        body = std::move(resp.data);
+        if (answer != nullptr) {
+            answer->routing = NetworkRequestHelper::GetHeader(resp.header, "routing").trimmed();
+            answer->fileName = dispositionName(NetworkRequestHelper::GetHeader(resp.header, "Content-Disposition"));
         }
 
-        QList<std::shared_ptr<Configs::Profile>> in;
+        const QString userInfoHeader = NetworkRequestHelper::GetHeader(resp.header, "Subscription-UserInfo");
+        if (!userInfoHeader.isEmpty()) subInfo = Configs::ParseSubUserInfo(userInfoHeader);
+        bool userInfoSeen = subInfo.valid;
 
-        if (group != nullptr) {
-            group->sub_last_update = QDateTime::currentMSecsSinceEpoch() / 1000;
-            group->info = sub_user_info;
-            Configs::dataManager->groupsRepo->Save(group);
-            in = Configs::dataManager->profilesRepo->GetProfileBatch(group->Profiles());
+        QString intervalHeader = NetworkRequestHelper::GetHeader(resp.header, "profile-update-interval");
+        if (intervalHeader.isEmpty()) intervalHeader = NetworkRequestHelper::GetHeader(resp.header, "x-profile-update-interval");
+        if (const int hours = parseUpdateInterval(intervalHeader); hours > 0) {
+            subInfo.server_interval = hours;
+            subInfo.valid = true;
+        }
+
+        QString profileTitle = decodeHeaderValue(NetworkRequestHelper::GetHeader(resp.header, "Profile-Title"));
+        if (!profileTitle.isEmpty()) {
+            subInfo.title = profileTitle;
+            subInfo.valid = true;
+        }
+
+        QString webPageUrl = NetworkRequestHelper::GetHeader(resp.header, "Profile-Web-Page-Url");
+        if (!webPageUrl.isEmpty()) {
+            subInfo.web_url = webPageUrl;
+            subInfo.valid = true;
+        }
+
+        const QString supportUrl = NetworkRequestHelper::GetHeader(resp.header, "Support-Url");
+        if (!supportUrl.isEmpty()) {
+            subInfo.support_url = supportUrl;
+            subInfo.valid = true;
+        }
+
+        QString announceMsg = decodeHeaderValue(NetworkRequestHelper::GetHeader(resp.header, "Announce"));
+        if (!announceMsg.isEmpty()) {
+            subInfo.announce = announceMsg;
+            subInfo.valid = true;
+        }
+
+        // Unix seconds of the next traffic reset (Remnawave).
+        bool refillOk = false;
+        const qint64 refill = NetworkRequestHelper::GetHeader(resp.header, "subscription-refill-date").trimmed().toLongLong(&refillOk);
+        if (refillOk && refill > 0) {
+            MW_show_log(QObject::tr("Subscription traffic of %1 resets on %2").arg(name, QLocale().toString(QDateTime::fromSecsSinceEpoch(refill), QLocale::ShortFormat)));
+            subInfo.refill = refill;
+            subInfo.valid = true;
+        }
+
+        const QByteArray head = metadataHead(body);
+        scan::forEachLine(scan::view(head), [&](std::string_view rawLine) -> bool {
+            auto line = scan::trim(rawLine);
+            if (line.empty()) return true;
+            if (!line.starts_with('#') && !line.starts_with("//")) return false;
+
+            std::string_view comment = line.starts_with("//") ? line.substr(2) : line.substr(1);
+            comment = scan::trim(comment);
+
+            const auto colon = comment.find(':');
+            if (colon == std::string_view::npos) return true;
+
+            const auto key = scan::trim(comment.substr(0, colon));
+            const auto val = scan::trim(comment.substr(colon + 1));
+            const QString valStr = QString::fromUtf8(val.data(), static_cast<qsizetype>(val.size()));
+
+            if (!userInfoSeen && scan::startsWithNoCase(key, "subscription-userinfo")) {
+                if (const auto parsed = Configs::ParseSubUserInfo(valStr); parsed.valid) {
+                    subInfo.upload = parsed.upload;
+                    subInfo.download = parsed.download;
+                    subInfo.total = parsed.total;
+                    subInfo.expire = parsed.expire;
+                    subInfo.has_quota = parsed.has_quota;
+                    subInfo.valid = true;
+                    userInfoSeen = true;
+                }
+            } else if (subInfo.server_interval == 0 && scan::startsWithNoCase(key, "profile-update-interval")) {
+                int hours = parseUpdateInterval(valStr);
+                if (hours > 0) {
+                    subInfo.server_interval = hours;
+                    subInfo.valid = true;
+                }
+            } else if (subInfo.title.isEmpty() && scan::startsWithNoCase(key, "profile-title")) {
+                subInfo.title = decodeHeaderValue(valStr);
+                if (!subInfo.title.isEmpty()) subInfo.valid = true;
+            } else if (subInfo.web_url.isEmpty() && scan::startsWithNoCase(key, "profile-web-page-url")) {
+                subInfo.web_url = valStr;
+                if (!subInfo.web_url.isEmpty()) subInfo.valid = true;
+            } else if (subInfo.support_url.isEmpty() && scan::startsWithNoCase(key, "support-url")) {
+                subInfo.support_url = valStr;
+                if (!subInfo.support_url.isEmpty()) subInfo.valid = true;
+            } else if (subInfo.announce.isEmpty() && (scan::startsWithNoCase(key, "announce") || scan::startsWithNoCase(key, "notice"))) {
+                subInfo.announce = decodeHeaderValue(valStr);
+                if (!subInfo.announce.isEmpty()) subInfo.valid = true;
+            }
+
+            return true;
+        });
+
+        MW_show_log("<<<<<<<< " + QObject::tr("Subscription request fininshed: %1").arg(name));
+        if (subInfo.server_interval > 0) {
+            MW_show_log(QObject::tr("Subscription server update interval: %1 hour(s)").arg(subInfo.server_interval));
+        }
+        return true;
+    }
+
+    UpdateOutcome GroupUpdater::importDocuments(int gid, QList<QByteArray> documents, const QString &emptyReason, bool quiet,
+                                                const QStringList &fileNames) {
+        auto &settings = Configs::dataManager->settingsRepo;
+        settings->imported_count = 0;
+        ImportSink sink(gid, nullptr);
+        ImportReport report;
+
+        MW_show_log(">>>>>>>> " + QObject::tr("Processing subscription data..."));
+        for (qsizetype i = 0; i < documents.size(); ++i) {
+            ParseDocument(std::move(documents[i]), sinkFor(sink, report), fileNames.value(i));
+        }
+        sink.finish();
+        MW_show_log(">>>>>>>> " + QObject::tr("Process complete, applying..."));
+
+        const int count = sink.stored();
+        report.setImported(count);
+        if (const auto lost = static_cast<int>(sink.entries.size()) - count; lost > 0) {
+            report.addFatal(QCoreApplication::translate("Validation", "%n profile(s) could not be saved to the database.", nullptr, lost));
+        }
+        if (count == 0) {
+            if (!emptyReason.isEmpty()) report.addFatal(emptyReason);
+            else if (!report.hasProblems()) report.addFatal(QCoreApplication::translate("Validation", "No profiles were found."));
+        }
+        settings->imported_count = count;
+        // The logged summary already carries the count, so the handler's own count line is skipped.
+        if (report.hasProblems()) logImportReport(report);
+        if (quiet) {
+            Engine::EngineEvents::SubscriptionFinished(count, true);
+        } else if (report.hasProblems()) {
+            offerLinkedSubscriptions(report);
+            ShowImportReport(QCoreApplication::translate("Validation", "Import"), report);
+            Engine::EngineEvents::SubscriptionFinished(-1, true);
+        } else {
+            Engine::EngineEvents::SubscriptionFinished(count, false);
+        }
+
+        UpdateOutcome outcome;
+        outcome.gid = gid;
+        if (gid >= 0 && Configs::dataManager->groupsRepo->GetGroup(gid) == nullptr) {
+            outcome = groupUpdaterMissingGroup(gid);
+        } else if (count == 0) {
+            outcome.failure = UpdateOutcome::Failure::Empty;
+            outcome.error = !emptyReason.isEmpty() ? emptyReason : report.fatalReasons().value(0, QStringLiteral("No profiles were found."));
+        } else {
+            outcome.addedIds = sink.storedIds();
+        }
+        outcome.report = std::move(report);
+        return outcome;
+    }
+
+    UpdateOutcome GroupUpdater::refresh(int gid, Surface surface) {
+        Configs::dataManager->settingsRepo->imported_count = 0;
+        auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+        if (group == nullptr) return groupUpdaterMissingGroup(gid);
+        if (group->archive) return groupUpdaterFailure(gid, UpdateOutcome::Failure::NoGroup, QStringLiteral("The group is archived."));
+
+        const QString url = group->url.trimmed();
+        QByteArray body;
+        Configs::SubUserInfo subInfo;
+        QString error;
+        FetchAnswer answer;
+        const auto identity = ResolveIdentity(group.get());
+        const bool fetched = fetch(url, group->name, identity, body, subInfo, &error, &answer);
+        // A new subscription still named after its host takes the server's file name (Remnawave: the user name).
+        if (fetched && surface == Surface::Report && !answer.fileName.isEmpty() && group->name == QUrl(url).host()) {
+            group->name = answer.fileName;
+            if (Configs::dataManager->groupsRepo->Save(group)) Engine::EngineEvents::GroupsChanged();
+        }
+        if (answer.hwid.refused()) return hwidRefusal(group, identity.sendHwid, answer.hwid, subInfo, surface);
+        QString routing = answer.routing;
+        if (!fetched) {
+            auto outcome = groupUpdaterFailure(gid, UpdateOutcome::Failure::Fetch, groupUpdaterFetchError(error));
+            outcome.report.addFatal(fetchFailure(error));
+            if (surface == Surface::Report) {
+                outcome.report.addFatal(QCoreApplication::translate("Validation", "The group %1 was created, but its first download failed. Update it to try again; if the download keeps failing, try another TLS version, HTTP version or User Agent in the group's Advanced settings.").arg(group->name));
+            }
+            if (surface != Surface::Log) ShowImportReport(reportTitle(surface, group->name), outcome.report);
+            return outcome;
+        }
+        const bool importRoute = group->import_sub_route;
+        // "off" means the header carries nothing; the link may then sit in the body instead.
+        if (importRoute && (routing.isEmpty() || routing.compare(QLatin1String("off"), Qt::CaseInsensitive) == 0)) {
+            if (const auto shipped = ShippedRoutingLink(body); !shipped.isEmpty()) routing = shipped;
+        }
+        UpdateOutcome outcome;
+        outcome.gid = gid;
+        applyRefresh(group, url, std::move(body), subInfo, surface, outcome);
+        if (importRoute && outcome.ok()) RouteUpdate::ImportSubscriptionRoute(gid, routing);
+        return outcome;
+    }
+
+    void GroupUpdater::applyRefresh(const std::shared_ptr<Configs::Group> &group, const QString &url, QByteArray body,
+                                    const Configs::SubUserInfo &subInfo, Surface surface, UpdateOutcome &result) {
+        auto &settings = Configs::dataManager->settingsRepo;
+        auto &profilesRepo = Configs::dataManager->profilesRepo;
+        auto &groupsRepo = Configs::dataManager->groupsRepo;
+        const int gid = group->id;
+        const auto options = group->sub_options;
+
+        if (group->url.trimmed() != url) {
+            MW_show_log(QObject::tr("The URL of %1 changed during the update, so the result was discarded.").arg(group->name));
+            result.failure = UpdateOutcome::Failure::Fetch;
+            result.error = QStringLiteral("The subscription URL changed during the update.");
+            return;
+        }
+
+        const ImportFilter filter(options);
+        for (const auto &warning : filter.warnings()) MW_show_log(QObject::tr("Filters of %1: %2").arg(group->name, warning));
+        const bool countryRules = filter.countries().active();
+        auto verdicts = countryRules ? groupsRepo->CountryVerdicts(gid) : QHash<QByteArray, QString>{};
+
+        // Not a single profile is far likelier a broken or blocked response than an emptied subscription: touch nothing.
+        ImportReport probeReport;
+        const auto probe = probeDocument(body, probeReport, filter, verdicts);
+        if (probe.found == 0) {
+            if (looksLikeWebPage(body)) {
+                probeReport.addFatal(QObject::tr("The server returned a web page instead of a subscription. If it is a CAPTCHA or a bot check, try another TLS version, HTTP version or User Agent in the group's Advanced settings."));
+            }
+            // Panels answer a device or quota limit with an empty list and an announcement saying why.
+            if (subInfo.valid) {
+                if (!subInfo.announce.isEmpty()) probeReport.addFatal(QObject::tr("Announcement from %1: %2").arg(group->name, subInfo.announce));
+                group->sub_info = subInfo;
+                group->info.clear();
+                groupsRepo->Save(group);
+            }
+            probeReport.addFatal(QObject::tr("No profiles found in the subscription: %1 was left unchanged.").arg(group->name));
+            logImportReport(probeReport);
+            offerLinkedSubscriptions(probeReport);
+            if (surface != Surface::Log) ShowImportReport(reportTitle(surface, group->name), probeReport);
+            result.failure = UpdateOutcome::Failure::Empty;
+            result.error = probeReport.fatalReasons().join('\n');
+            result.report = std::move(probeReport);
+            return;
+        }
+        // Likewise when the filters leave nothing: a provider renaming its servers must not empty the group.
+        if (probe.kept == 0) {
+            if (subInfo.valid) {
+                group->sub_info = subInfo;
+                group->info.clear();
+                groupsRepo->Save(group);
+            }
+            ImportReport filteredReport;
+            filteredReport.addFatal(QObject::tr("The filters of %1 remove all %2 profiles of the subscription, so the group was left unchanged.")
+                                        .arg(group->name)
+                                        .arg(probe.found));
+            logImportReport(filteredReport);
+            if (surface != Surface::Log) ShowImportReport(reportTitle(surface, group->name), filteredReport);
+            result.failure = UpdateOutcome::Failure::Empty;
+            result.error = QStringLiteral("The filters remove every profile of the subscription, so the group was left unchanged.");
+            result.report = std::move(filteredReport);
+            return;
+        }
+
+        group->sub_info = subInfo;
+        group->info.clear();
+        groupsRepo->Save(group);
+
+        // Auto selectors are local state, not servers the remote sent: keep them out of the diff.
+        const auto selectorIds = profilesRepo->GetProfileIdsByType("autoselector");
+        const QSet<int> selectors(selectorIds.begin(), selectorIds.end());
+        QList<QPair<int, int>> sticky;
+        QSet<int> stickyIDs;
+        for (int i = 0; i < group->profiles.size(); i++) {
+            if (!selectors.contains(group->profiles[i])) continue;
+            sticky << qMakePair(i, group->profiles[i]);
+            stickyIDs.insert(group->profiles[i]);
+        }
+        const auto members = [&] {
+            QList<int> ids;
+            for (int id : group->profiles) {
+                if (!stickyIDs.contains(id)) ids << id;
+            }
+            return ids;
+        };
+
+        // Ids a running auto selector can no longer trust: deleted, or same id with new settings.
+        QList<int> disturbed;
+        QSet<int> keptIds;
+        bool deleteFailed = false;
+        bool cleared = false;
+        std::shared_ptr<Configs::Profile> stoppedRunning;
+        int updatedRunning = -1;
+        QList<Configs::HopReference> clearedHops;
+        if (settings->sub_clear) {
+            MW_show_log(QObject::tr("Clearing profiles..."));
+            auto doomed = members();
+            if (options.keep_working) {
+                QSet<int> working;
+                forEachProfile(doomed, [&](const std::shared_ptr<Configs::Profile> &ent) {
+                    // The filters win over keep_working.
+                    if (ent->IsWorking() && filter.judge(*ent, ent->test_country) == ImportFilter::Verdict::Keep) working.insert(ent->id);
+                });
+                doomed.removeIf([&working](int id) { return working.contains(id); });
+            }
+            const auto outcome = deleteProfiles(doomed);
+            if (!outcome.ok) {
+                PostNotice({NoticeLevel::Error, "Internal Error", "DB Error when deleting profiles, Please try again."});
+                result.failure = UpdateOutcome::Failure::Database;
+                result.error = QStringLiteral("The old profiles could not be deleted from the database.");
+                return;
+            }
+            disturbed = outcome.deleted;
+            stoppedRunning = outcome.stopped;
+            clearedHops = outcome.clearedHops;
+            result.removed = static_cast<int>(outcome.deleted.size());
+            // A survivor still belongs to the subscription: fall through to the diff.
+            cleared = members().isEmpty();
+        }
+
+        QList<OldEntry> old;
+        QSet<int> working;
+        if (!cleared) {
+            forEachProfile(members(), [&](const std::shared_ptr<Configs::Profile> &ent) {
+                old.append({ent->id, {contentKeyOf(*ent), identityKeyOf(*ent)}, ent->outbound->DisplayTypeAndName(), ent->outbound->name});
+                if (options.keep_working && ent->IsWorking() && filter.judge(*ent, ent->test_country) == ImportFilter::Verdict::Keep) {
+                    working.insert(ent->id);
+                }
+            });
+        }
+        ContentIndex index(old);
+        ImportSink sink(gid, cleared ? nullptr : &index);
+        ImportReport report;
+
+        // A filtered-out profile never reaches the database; an old one that no longer passes goes stale below.
+        int filteredOut = 0;
+        QSet<QByteArray> arrived;
+        auto parseSink = sinkFor(sink, report);
+        if (filter.active()) {
+            const bool keyed = countryRules || !cleared;
+            parseSink.profile = [&](std::shared_ptr<Configs::Profile> ent) {
+                auto key = keyed ? contentKeyOf(*ent) : QByteArray();
+                if (countryRules) arrived.insert(key);
+                if (!admitted(filter, verdicts, *ent, key)) {
+                    ++filteredOut;
+                    return;
+                }
+                sink.add(std::move(ent), std::move(key));
+            };
         }
 
         MW_show_log(">>>>>>>> " + QObject::tr("Processing subscription data..."));
-        rawUpdater->update(content);
-        content.clear();
-        Configs::dataManager->profilesRepo->AddProfileBatch(rawUpdater->updated_order, rawUpdater->gid_add_to);
+        ParseDocument(std::move(body), parseSink);
+        sink.flush();
+        // Verdicts for content the subscription no longer sends would only grow the table.
+        if (countryRules) verdicts.removeIf([&arrived](const QHash<QByteArray, QString>::iterator it) { return !arrived.contains(it.key()); });
         MW_show_log(">>>>>>>> " + QObject::tr("Process complete, applying..."));
+        report.setImported(sink.stored());
 
-        if (group != nullptr) {
-            QList<std::shared_ptr<Configs::Profile>> out_all;
-            out_all = Configs::dataManager->profilesRepo->GetProfileBatch(group->Profiles());;
-
-            QString change_text;
-            QList<int> newProfileIDs;
-
-            QList<std::shared_ptr<Configs::Profile>> update_keep;
-            QList<std::shared_ptr<Configs::Profile>> update_del;
-            QList<std::shared_ptr<Configs::Profile>> only_out;
-            QList<std::shared_ptr<Configs::Profile>> only_in;
-            QList<std::shared_ptr<Configs::Profile>> out;
-            // Keep unchanged profiles so their saved test results survive subscription refresh.
-            Configs::ProfileFilter::OnlyInSrc_ByPointer(out_all, in, out);
-            Configs::ProfileFilter::OnlyInSrc(in, out, only_in, false);
-            Configs::ProfileFilter::OnlyInSrc(out, in, only_out, false);
-            Configs::ProfileFilter::Common(in, out, update_keep, update_del, false);
-            QString notice_added;
-            QString notice_deleted;
-            if (only_out.size() < 1000)
-            {
-                for (const auto &ent: only_out) {
-                    notice_added += "[+] " + ent->outbound->DisplayTypeAndName() + "\n";
-                }
-            } else
-            {
-                notice_added += QString("[+] ") + "added " + Int2String(only_out.size()) + "\n";
-            }
-            if (only_in.size() < 1000)
-            {
-                for (const auto &ent: only_in) {
-                    notice_deleted += "[-] " + ent->outbound->DisplayTypeAndName() + "\n";
-                }
-            } else
-            {
-                notice_deleted += QString("[-] ") + "deleted " + Int2String(only_in.size()) + "\n";
-            }
-
-            for (const auto &ent: only_out) {
-                newProfileIDs.append(ent->id);
-            }
-
-            // sort according to order in remote
-            group->profiles.clear();
-            for (const auto &ent: rawUpdater->updated_order) {
-                auto deleted_index = update_del.indexOf(ent);
-                if (deleted_index >= 0) {
-                    if (deleted_index >= update_keep.count()) continue; // should not happen
-                    const auto& ent2 = update_keep[deleted_index];
-                    group->profiles.append(ent2->id);
-                } else {
-                    group->profiles.append(ent->id);
-                }
-            }
-            Configs::dataManager->groupsRepo->Save(group);
-
-            // cleanup
-            QList<int> del_ids;
-            for (const auto &ent: out_all) {
-                if (!group->HasProfile(ent->id)) {
-                    del_ids.append(ent->id);
-                }
-            }
-            if (!Configs::dataManager->profilesRepo->BatchDeleteProfiles(del_ids, Configs::dataManager->settingsRepo->allow_stopping_active_profile)) {
-                runOnUiThread([=] {
-                   MessageBoxWarning("Internal error", "DB Error when deleting profiles, data may be corrupted");
-                });
-            }
-
-            if (group->sort_method != GroupSortMethod::Raw) {
-                GroupSortAction savedSort;
-                savedSort.method = group->sort_method;
-                savedSort.descending = group->sort_descending;
-                group->SortProfiles(savedSort, true);
-                Configs::dataManager->groupsRepo->Save(group);
-            }
-
-            change_text = "\n" + QObject::tr("Added %1 profiles:\n%2\nDeleted %3 Profiles:\n%4")
-                                     .arg(only_out.length())
-                                     .arg(notice_added)
-                                     .arg(only_in.length())
-                                     .arg(notice_deleted);
-            if (only_out.length() + only_in.length() == 0) change_text = QObject::tr("Nothing");
-
-            MW_show_log("<<<<<<<< " + QObject::tr("Change of %1:").arg(group->name) + "\n" + change_text);
-            MW_dialog_message(MwMessage::SubscriptionFinished, {MwArg::Quiet});
-            if (!newProfileIDs.isEmpty() && MW_speedtest_profiles) {
-                MW_show_log(QObject::tr("Starting speedtest for %1 new profile(s)...").arg(newProfileIDs.size()));
-                MW_speedtest_profiles(newProfileIDs);
+        QString change_text;
+        if (cleared) {
+            result.added = sink.stored();
+            if (sink.entries.size() >= 1000) {
+                change_text += "[+] " + Int2String(sink.entries.size()) + " profiles\n";
+            } else {
+                for (const auto &entry : sink.entries) change_text += "[+] " + entry.display + "\n";
             }
         } else {
-            Configs::dataManager->settingsRepo->imported_count = rawUpdater->updated_order.count();
-            MW_dialog_message(MwMessage::SubscriptionFinished, {});
+            const auto plan = Reconcile(old, sink.entries, index);
+            result.added = static_cast<int>(plan.added.size());
+            result.updated = static_cast<int>(plan.updates.size());
+            for (const auto &[oldId, newId, byName] : plan.updates) {
+                auto oldEnt = profilesRepo->GetProfile(oldId);
+                const auto newEnt = profilesRepo->GetProfile(newId);
+                if (oldEnt != nullptr && newEnt != nullptr) {
+                    oldEnt->outbound = newEnt->outbound;
+                    // Still stamped with the temporary row's id; VPN credential overrides are keyed by it.
+                    oldEnt->outbound->profile_id = oldId;
+                    oldEnt->name = oldEnt->outbound->name;
+                    // Possibly another server: tested like the arrival, not by the old results.
+                    if (byName) {
+                        oldEnt->type = newEnt->type;
+                        oldEnt->ClearTestResults();
+                        oldEnt->test_country = newEnt->test_country;
+                        if (oldId == Engine::Lifecycle::ResumeTargetId()) updatedRunning = oldId;
+                    }
+                    profilesRepo->Save(oldEnt);
+                }
+                disturbed << oldId;
+            }
+
+            QList<int> stale;
+            QList<int> keptWorking;
+            for (int id : plan.stale) (working.contains(id) ? keptWorking : stale) << id;
+
+            const auto previousOrder = group->profiles;
+            group->profiles = plan.order;
+            for (const auto &[position, id] : sticky) {
+                group->profiles.insert(std::min<qsizetype>(position, group->profiles.size()), id);
+            }
+            groupsRepo->Save(group);
+
+            const auto outcome = deleteProfiles(stale);
+            if (!outcome.ok) {
+                reportDeleteFailure();
+                deleteFailed = true;
+            }
+            disturbed << outcome.deleted;
+            if (outcome.stopped != nullptr) stoppedRunning = outcome.stopped;
+            clearedHops << outcome.clearedHops;
+            // stale also lists the fresh rows that only carried an update into an old id.
+            const QSet<int> deletedIds(outcome.deleted.begin(), outcome.deleted.end());
+            for (const auto &entry : old) {
+                if (deletedIds.contains(entry.id)) ++result.removed;
+            }
+            for (int id : outcome.kept) keptIds << id;
+            for (int id : keptWorking) keptIds << id;
+
+            // Nothing rebuilds group->profiles from the rows: a survivor left out here is orphaned.
+            const auto restore = [&](int id) {
+                if (group->HasProfile(id)) return false;
+                const auto position = previousOrder.indexOf(id);
+                group->profiles.insert(position < 0 ? group->profiles.size()
+                                                    : std::min<qsizetype>(position, group->profiles.size()), id);
+                return true;
+            };
+            QString notice_kept;
+            for (int id : outcome.kept) {
+                if (!restore(id)) continue;
+                if (const auto ent = profilesRepo->GetProfile(id); ent != nullptr) {
+                    notice_kept += "[=] " + ent->outbound->DisplayTypeAndName() + "\n";
+                }
+            }
+            QStringList workingNames;
+            for (int id : keptWorking) {
+                if (!restore(id)) continue;
+                if (const auto ent = profilesRepo->GetProfile(id); ent != nullptr) workingNames << ent->outbound->DisplayTypeAndName();
+            }
+            // The subscription's order becomes the arrangement, otherwise a saved one would hold every arrival back at the end.
+            // Pins stay the user's: deleted ones drop out, the rest keep their place above it.
+            group->custom_order = group->profiles;
+            group->NormalizePins();
+            if (!outcome.kept.isEmpty() || !keptWorking.isEmpty()) groupsRepo->Save(group);
+
+            auto deletedNames = plan.deleted;
+            if (!keptWorking.isEmpty()) {
+                const QSet<int> doomed(stale.begin(), stale.end());
+                deletedNames.clear();
+                for (const auto &entry : old) {
+                    if (doomed.contains(entry.id)) deletedNames << entry.display;
+                }
+            }
+
+            change_text = "\n" + QObject::tr("Added %1 profiles:\n%2\nUpdated %3 profiles:\n%4\nDeleted %5 Profiles:\n%6")
+                                     .arg(plan.added.size())
+                                     .arg(notice(plan.added, "[+]", "added"))
+                                     .arg(plan.updates.size())
+                                     .arg(notice(plan.updated, "[~]", "updated"))
+                                     .arg(deletedNames.size())
+                                     .arg(notice(deletedNames, "[-]", "deleted"));
+            if (!notice_kept.isEmpty()) {
+                change_text += "\n" + QObject::tr("Still in use, so kept instead of deleted:\n%1").arg(notice_kept);
+            }
+            if (!workingNames.isEmpty()) {
+                change_text += "\n" + QObject::tr("Working, so kept instead of deleted:\n%1").arg(notice(workingNames, "[=]", "kept"));
+            }
+            if (plan.added.isEmpty() && plan.updates.isEmpty() && deletedNames.isEmpty() && keptWorking.isEmpty()) {
+                change_text = QObject::tr("Nothing");
+            }
         }
+        change_text += hopNotice(clearedHops);
+        if (filteredOut > 0) change_text += "\n" + QObject::tr("Filtered out %1 profiles.").arg(filteredOut);
+
+        const auto flagged = removeFlagged(members(), options, change_text);
+        disturbed << flagged.deleted;
+        if (flagged.stopped != nullptr) stoppedRunning = flagged.stopped;
+        result.removed += static_cast<int>(flagged.deleted.size());
+        for (int id : flagged.kept) keptIds << id;
+
+        // Country rules judge by an IP test: members with a known country are settled here, the rest once tested.
+        QList<int> untested;
+        UrlTester countryTest;
+        bool countryFailed = false;
+        if (countryRules) {
+            {
+                QMutexLocker locker(&mutex);
+                countryTest = countryTester;
+            }
+            const auto countries = applyCountryRules(group, filter.countries(), verdicts, countryTest == nullptr, change_text);
+            untested = countries.untested;
+            disturbed << countries.deleted;
+            if (countries.stopped != nullptr) stoppedRunning = countries.stopped;
+            result.removed += static_cast<int>(countries.deleted.size());
+            for (int id : countries.kept) keptIds << id;
+            countryFailed = !countries.ok;
+        }
+        result.kept = static_cast<int>(keptIds.size());
+        if (deleteFailed || !flagged.ok || countryFailed) {
+            result.failure = UpdateOutcome::Failure::Database;
+            result.error = QStringLiteral("Some profiles could not be deleted from the database.");
+        }
+
+        // The subscription's own order replaced the group's above.
+        group->Resort();
+        // Stamped only once the update went through, so an interrupted one is retried instead of counting as fresh.
+        group->sub_last_update = QDateTime::currentSecsSinceEpoch();
+        groupsRepo->Save(group);
+
+        MW_show_log("<<<<<<<< " + QObject::tr("Change of %1:").arg(group->name) + "\n" + change_text);
+        if (report.hasProblems()) logImportReport(report);
+        if (surface == Surface::Diff && settings->sub_show_change_popup) {
+            const auto diffTitle = QObject::tr("Change of %1").arg(group->name);
+            auto diffBody = change_text.trimmed();
+            if (diffBody.isEmpty()) diffBody = QObject::tr("Nothing");
+            if (report.hasProblems()) {
+                diffBody += "\n\n" + QCoreApplication::translate("Validation", "Problems:") + "\n" + report.summary();
+                if (const auto details = report.details(); !details.isEmpty()) diffBody += "\n" + details;
+            }
+            Engine::EngineEvents::SubscriptionDiff(diffTitle, diffBody);
+        } else if (surface != Surface::Log && report.hasProblems()) {
+            offerLinkedSubscriptions(report);
+            ShowImportReport(reportTitle(surface, group->name), report);
+        }
+        if (stoppedRunning != nullptr) reconnectSuccessor(members(), stoppedRunning);
+        else if (updatedRunning >= 0) reconnectUpdated(updatedRunning);
+        // Auto selectors resolve members from the group at build time, so a refresh can invalidate an untouched one.
+        Engine::EngineEvents::SubscriptionGroupChanged(group->id, disturbed);
+        Engine::EngineEvents::SubscriptionFinished(-1, true);
+        result.report = std::move(report);
+
+        const bool interactive = surface != Surface::Log;
+        if (!untested.isEmpty() && countryTest != nullptr) {
+            MW_show_log(QObject::tr("Testing the exit country of %1 profiles of %2 for its country rules. On a large group this takes a while.")
+                            .arg(untested.size())
+                            .arg(group->name));
+            // The URL test waits for the country test, so it skips the profiles that one removes.
+            countryTest(untested, interactive, [=, this] { enqueue({-1, false, [=, this] { afterCountryTest(gid, interactive); }, nullptr}); });
+            return;
+        }
+        if (options.url_test) startUrlTest(gid, members(), interactive);
+    }
+
+    void GroupUpdater::startUrlTest(int gid, const QList<int> &profileIDs, bool interactive) {
+        UrlTester tester;
+        {
+            QMutexLocker locker(&mutex);
+            tester = urlTester;
+        }
+        if (tester == nullptr) return;
+        const qint64 testedSince = QDateTime::currentSecsSinceEpoch();
+        // Back through the queue, so the follow-up never races another job over the group.
+        tester(profileIDs, interactive, [=, this] { enqueue({-1, false, [=, this] { afterUrlTest(gid, testedSince); }, nullptr}); });
+    }
+
+    void GroupUpdater::afterCountryTest(int gid, bool interactive) {
+        const auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+        if (group == nullptr || group->archive) return;
+        const auto options = group->sub_options;
+        if (const ImportFilter filter(options); filter.countries().active()) {
+            auto verdicts = Configs::dataManager->groupsRepo->CountryVerdicts(gid);
+            QString report;
+            const auto countries = applyCountryRules(group, filter.countries(), verdicts, true, report);
+            if (!countries.untested.isEmpty()) {
+                report += "\n" + QObject::tr("%1 profiles without a test result were kept; the next update tests them again.").arg(countries.untested.size());
+            }
+            if (!report.isEmpty()) MW_show_log("<<<<<<<< " + QObject::tr("After the country test of %1:").arg(group->name) + report);
+            if (countries.stopped != nullptr) reconnectSuccessor(withoutSelectors(group->Profiles()), countries.stopped);
+            Engine::EngineEvents::SubscriptionGroupChanged(gid, countries.deleted);
+            Engine::EngineEvents::SubscriptionFinished(-1, true);
+        }
+        if (options.url_test) startUrlTest(gid, withoutSelectors(group->Profiles()), interactive);
+    }
+
+    void GroupUpdater::afterUrlTest(int gid, qint64 testedSince) {
+        const auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+        if (group == nullptr || group->archive) return;
+        const auto options = group->sub_options;
+        if (!options.url_test || (!options.remove_unavailable && !options.sort_by_latency)) return;
+
+        QString report;
+        const auto deleted = removeUnavailableAndSort(group, options, testedSince, report);
+        if (!report.isEmpty()) MW_show_log("<<<<<<<< " + QObject::tr("After the URL test of %1:").arg(group->name) + report);
+
+        Engine::EngineEvents::SubscriptionGroupChanged(gid, deleted);
+        Engine::EngineEvents::SubscriptionFinished(-1, true);
     }
 } // namespace Subscription
-
-bool UI_update_all_groups_Updating = false;
-
-#define should_skip_group(g) (g == nullptr || g->url.isEmpty() || g->archive || (onlyAllowed && g->skip_auto_update))
-
-void serialUpdateSubscription(const QList<int> &groupsTabOrder, int _order, bool onlyAllowed) {
-    if (_order >= groupsTabOrder.size()) {
-        UI_update_all_groups_Updating = false;
-        return;
-    }
-
-    // calculate this group
-    auto group = Configs::dataManager->groupsRepo->GetGroup(groupsTabOrder[_order]);
-    if (group == nullptr || should_skip_group(group)) {
-        serialUpdateSubscription(groupsTabOrder, _order + 1, onlyAllowed);
-        return;
-    }
-
-    int nextOrder = _order + 1;
-    while (nextOrder < groupsTabOrder.size()) {
-        auto nextGid = groupsTabOrder[nextOrder];
-        auto nextGroup = Configs::dataManager->groupsRepo->GetGroup(nextGid);
-        if (!should_skip_group(nextGroup)) {
-            break;
-        }
-        nextOrder += 1;
-    }
-
-    // Async update current group
-    UI_update_all_groups_Updating = true;
-    Subscription::groupUpdater->AsyncUpdate(group->url, group->id, [=] {
-        serialUpdateSubscription(groupsTabOrder, nextOrder, onlyAllowed);
-    });
-}
-
-void UI_update_all_groups(bool onlyAllowed) {
-    if (UI_update_all_groups_Updating) {
-        MW_show_log("The last subscription update has not exited.");
-        return;
-    }
-
-    auto groupsTabOrder = Configs::dataManager->groupsRepo->GetGroupsTabOrder();
-    serialUpdateSubscription(groupsTabOrder, 0, onlyAllowed);
-}

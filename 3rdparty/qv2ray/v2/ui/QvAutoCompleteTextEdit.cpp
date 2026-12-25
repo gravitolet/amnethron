@@ -55,28 +55,29 @@
 #include <QApplication>
 #include <QCompleter>
 #include <QKeyEvent>
-#include <QListView>
 #include <QModelIndex>
 #include <QScrollBar>
-#include <QStyle>
 #include <QStringListModel>
 #include <QToolTip>
 #include <QtDebug>
 
 namespace Qv2ray::ui::widgets {
-    AutoCompleteTextEdit::AutoCompleteTextEdit(const QString &prefix, const QStringList &sourceStrings, QWidget *parent) : QPlainTextEdit(parent) {
+    AutoCompleteTextEdit::AutoCompleteTextEdit(const QString &prefix, const QStringList &sourceStrings, QWidget *parent)
+        : AutoCompleteTextEdit(prefix, static_cast<QAbstractItemModel *>(nullptr), parent) {
+        c->setModel(new QStringListModel(sourceStrings, c));
+    }
+
+    AutoCompleteTextEdit::AutoCompleteTextEdit(const QString &prefix, QAbstractItemModel *sourceModel, QWidget *parent) : QPlainTextEdit(parent) {
         this->prefix = prefix;
         this->setLineWrapMode(QPlainTextEdit::NoWrap);
         c = new QCompleter(this);
-        c->setModel(new QStringListModel(sourceStrings, c));
-        // The rule-set catalog has thousands of one-line entries; without uniform sizes
-        // the popup measures every row each time it is shown.
-        if (auto *view = qobject_cast<QListView *>(c->popup()))
-            view->setUniformItemSizes(true);
+        c->setModel(sourceModel);
         c->setWidget(this);
         c->setCompletionMode(QCompleter::PopupCompletion);
         c->setCaseSensitivity(Qt::CaseInsensitive);
         c->setFilterMode(Qt::MatchContains);
+        // Program paths run long; keeping both ends shows the folder and the executable.
+        c->popup()->setTextElideMode(Qt::ElideMiddle);
         QObject::connect(c, static_cast<void (QCompleter::*)(const QString &)>(&QCompleter::activated), this, &AutoCompleteTextEdit::insertCompletion);
     }
 
@@ -97,48 +98,47 @@ namespace Qv2ray::ui::widgets {
         return tc.selectedText();
     }
 
+    // A complete value stays selected over the first match, so Enter keeps what was typed.
+    void AutoCompleteTextEdit::selectCompletion(const QString &line) {
+        const auto *model = c->completionModel();
+        int best = 0;
+        for (int row = 0, rows = model->rowCount(); row < rows; ++row) {
+            if (model->index(row, 0).data(c->completionRole()).toString() == line) {
+                best = row;
+                break;
+            }
+        }
+        c->popup()->setCurrentIndex(model->index(best, 0));
+    }
+
+    // Sized to the widest row, but capped so a long path cannot stretch the popup across the screen.
+    void AutoCompleteTextEdit::showPopup() {
+        auto *popup = c->popup();
+        const int natural = popup->sizeHintForColumn(0) + popup->verticalScrollBar()->sizeHint().width();
+        const int cap = fontMetrics().averageCharWidth() * 60;
+        QRect cr = cursorRect();
+        cr.setWidth(qMin(natural, cap));
+        c->complete(cr);
+    }
+
     QString AutoCompleteTextEdit::wordUnderCursor() const {
         QTextCursor tc = textCursor();
         tc.select(QTextCursor::WordUnderCursor);
         return tc.selectedText();
     }
 
-    void AutoCompleteTextEdit::updateCompletionPrefix(const QString &text) {
-        if (text == c->completionPrefix())
-            return;
-        c->setCompletionPrefix(text);
-        c->popup()->setCurrentIndex(c->completionModel()->index(0, 0));
-    }
-
-    int AutoCompleteTextEdit::completionPopupWidth() {
-        // Measured once: QAbstractItemView::sizeHintForColumn walks every row on each call.
-        if (popupWidth < 0) {
-            const auto *popup = c->popup();
-            const auto metrics = popup->fontMetrics();
-            int widest = 0;
-            for (const auto &item : static_cast<QStringListModel *>(c->model())->stringList())
-                widest = qMax(widest, metrics.horizontalAdvance(item));
-            const int itemMargin = 2 * (popup->style()->pixelMetric(QStyle::PM_FocusFrameHMargin, nullptr, popup) + 1);
-            popupWidth = widest + itemMargin + 2 * popup->frameWidth();
-        }
-        return popupWidth + c->popup()->verticalScrollBar()->sizeHint().width();
-    }
-
-    void AutoCompleteTextEdit::showCompletionPopup() {
-        QRect cr = cursorRect();
-        cr.setWidth(completionPopupWidth());
-        c->complete(cr); // popup it up!
-    }
-
     void AutoCompleteTextEdit::focusInEvent(QFocusEvent *e) {
         if (c)
             c->setWidget(this);
 
-        // Focus comes back here when the popup closes; reopening it would swallow the next click.
-        if (e->reason() != Qt::PopupFocusReason) {
-            updateCompletionPrefix(lineUnderCursor());
-            showCompletionPopup();
+        if (lineUnderCursor().isEmpty()) {
+            c->setCompletionPrefix("");
+            c->popup()->setCurrentIndex(c->completionModel()->index(0, 0));
+        } else if (auto word = lineUnderCursor(); word != c->completionPrefix()) {
+            c->setCompletionPrefix(word);
+            selectCompletion(word);
         }
+        showPopup();
 
         QPlainTextEdit::focusInEvent(e);
     }
@@ -152,7 +152,7 @@ namespace Qv2ray::ui::widgets {
         const bool isTab = (e->modifiers().testFlag(Qt::NoModifier) && e->key() == Qt::Key_Tab);
         const bool isOtherSpace = e->text() == "　";
         //
-        if (isSpace && !lineUnderCursor().startsWith("processName:") && !lineUnderCursor().startsWith("processPath:") || isTab || isOtherSpace) {
+        if ((isSpace && !spacesAllowed && !lineUnderCursor().startsWith("processName:") && !lineUnderCursor().startsWith("processPath:")) || isTab || isOtherSpace) {
             QToolTip::showText(this->mapToGlobal(QPoint(0, 0)), tr("You can not input space characters here."), this, QRect{}, 2000);
             return;
         }
@@ -179,8 +179,9 @@ namespace Qv2ray::ui::widgets {
             return;
 
         if (lineUnderCursor().isEmpty()) {
-            updateCompletionPrefix(QString());
-            showCompletionPopup();
+            c->setCompletionPrefix("");
+            c->popup()->setCurrentIndex(c->completionModel()->index(0, 0));
+            showPopup();
             return;
         }
 
@@ -193,8 +194,11 @@ namespace Qv2ray::ui::widgets {
             return;
         }
 
-        updateCompletionPrefix(lineUnderCursor());
+        if (auto word = lineUnderCursor(); word != c->completionPrefix()) {
+            c->setCompletionPrefix(word);
+            selectCompletion(word);
+        }
 
-        showCompletionPopup();
+        showPopup();
     }
 } // namespace Qv2ray::ui::widgets

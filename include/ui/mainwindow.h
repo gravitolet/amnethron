@@ -8,45 +8,75 @@
 
 #include "include/global/Configs.hpp"
 #include "include/stats/connections/connectionLister.hpp"
-#include "3rdparty/qv2ray/v2/ui/widgets/speedchart/SpeedWidget.hpp"
+#include "include/stats/traffic/TrafficLine.hpp"
 #include "include/database/entities/Profile.h"
 #ifdef Q_OS_LINUX
 #include <QtDBus>
 #endif
 
-#ifndef MW_INTERFACE
-
+#include <array>
+#include <deque>
+#include <optional>
 #include <QKeyEvent>
-#include <QSystemTrayIcon>
+#include "include/ui/widget/TrayIcon.hpp"
+#include <QPointer>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QQueue>
 #include <QWaitCondition>
 #include <QProcess>
 #include <QTextDocument>
 #include <QShortcut>
+#include <QKeySequence>
+#include <QSet>
+#include <QHash>
+#include <QIcon>
+#include <QPixmap>
+#include <QToolButton>
 #include <QCheckBox>
 #include <QSemaphore>
 #include <QMutex>
-#include <QSet>
 #include <QThreadPool>
-#include <QLocalServer>
-#include <QLocalSocket>
 
-#include "group/GroupSort.hpp"
-#include "include/global/GuiUtils.hpp"
-#include "include/ui/utils/DataViewHtmlGenerator.h"
+#include "include/database/entities/GroupSort.h"
+#include "include/engine/EnginePolicy.h"
+#include "include/engine/EngineTypes.h"
+#include "include/engine/tests/TestObserver.h"
+#include "include/ui/setting/Icon.hpp"
+#include "include/ui/utils/DataViewGenerator.h"
+#include "include/ui/utils/GuiUtils.hpp"
+#include "include/ui/utils/ProfilesFilterProxyModel.h"
 #include "include/ui/utils/ProfilesTableModel.h"
 #include "ui_mainwindow.h"
 
-#endif
-
-namespace Configs_sys {
-    class CoreProcess;
-}
-
 namespace Configs {
-    class Group;
+    enum simpleAction : int;
+    struct SimpleTarget;
+    struct IpListEntry;
 }
+
+namespace Engine {
+    class ConnectionManager;
+    class CoreSupervisor;
+    class ExitController;
+    class TestRunner;
+    class VpnAuthController;
+}
+
+class QMessageBox;
+class TrayProfileSelector;
+class TrayOtpCodes;
+class GlobalHotkeys;
+class DialogVpnAuth;
+class DialogIpLists;
+class DialogRuleTester;
+class CommandPalette;
+
+namespace Qv2ray::ui {
+    class SyntaxHighlighter;
+    enum class LogLevel : quint8;
+}
+namespace SettingsIndex { struct Item; }
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -54,51 +84,84 @@ namespace Ui {
 }
 QT_END_NAMESPACE
 
-class MainWindow : public QMainWindow {
+enum class RefreshAnchor {
+    KeepPlace,
+    Removal,
+};
+
+using ExitReason = Engine::ExitReason;
+
+class MainWindow : public QMainWindow, public Engine::EnginePolicy, public Engine::TestObserver {
     Q_OBJECT
 
 public:
+    using ConnectionState = Engine::ConnectionState;
+    using StartOutcome = Engine::StartOutcome;
+    using StartRequest = Engine::StartRequest;
+    using ModeChange = Engine::ModeChange;
+
     explicit MainWindow(QWidget *parent = nullptr);
 
     ~MainWindow() override;
 
-    void prepare_exit();
-
-    void refresh_proxy_list(const QList<int> &ids = {}, bool mayNeedReset = false);
+    void refresh_proxy_list(const QList<int> &ids = {}, bool mayNeedReset = false,
+                            RefreshAnchor anchor = RefreshAnchor::KeepPlace);
 
     void show_group(int gid);
 
+    void show_group_tab_menu(const QPoint &tabBarPos);
+
     void refresh_groups();
+
+    QString groupTabToolTip(int gid) const;
 
     void refresh_status(const QString &traffic_update = "");
 
-    void update_traffic_graph(int proxyDl, int proxyUp, int directDl, int directUp);
+    // After the custom tray icons on disk changed.
+    void refreshTrayIcon();
 
+    // Lines of the config about to run; must arrive before its first add_traffic_point.
+    void set_traffic_lines(const QList<Stats::TrafficLine> &lines);
+
+    // values: [down, up] per line of the last set_traffic_lines, in its order.
+    void add_traffic_point(qint64 monoMs, bool coreRunning, const QVector<double> &values,
+                           double proxyDown, double proxyUp, double directDown, double directUp);
+
+    // User start actions only: in select mode the profile becomes the pick. Engine restarts call the ConnectionManager directly.
     void profile_start(int _id = -1);
 
-    void profile_stop(bool crash = false, bool block = false, bool manual = false);
+    void profile_stop(bool crash = false, bool block = false, bool manual = false, bool interactive = true);
 
-    void set_spmode_system_proxy(bool enable, bool save = true);
+    int get_profile_to_start();
+
+    // Safe from any thread.
+    std::shared_ptr<Configs::Profile> runningSnapshot() const;
 
     void toggle_system_proxy();
 
-    void set_spmode_vpn(bool enable, bool save = true);
-
-    bool get_elevated_permissions(int reason = 3);
-
     void start_select_mode(QObject *context, const std::function<void(int)> &callback);
 
-    void RegisterHotkey(bool unregister);
+    // Returns a line per global hotkey that could not be registered.
+    QStringList RegisterHotkey(bool unregister);
+
+    bool IsGlobalHotkeySupported() const;
 
     bool StopVPNProcess();
 
-    void UpdateConnectionList(const QMap<QString, Stats::ConnectionMetadata>& toUpdate, const QMap<QString, Stats::ConnectionMetadata>& toAdd);
-
-    void UpdateConnectionListWithRecreate(const QList<Stats::ConnectionMetadata>& connections);
+    // Whole poll snapshot in the lister's order, never a delta. UI thread only.
+    void UpdateConnectionList(const QList<Stats::ConnectionMetadata>& connections);
 
     void UpdateDataView(bool force = false);
 
+    void refresh_auto_selector_view();
+
+    class DialogAutoSelector *m_autoSelectorDialog = nullptr;
+
     void setDownloadReport(const DownloadProgressReport& report, bool show);
+
+    void showIpListsDialog(int selectListId = -1);
+
+    void refreshScannerDataView(bool force = false);
 
 signals:
 
@@ -110,8 +173,6 @@ public slots:
 
     void on_menu_exit_triggered();
 
-#ifndef MW_INTERFACE
-
 private slots:
 
     void on_masterLogBrowser_customContextMenuRequested(const QPoint &pos);
@@ -122,13 +183,19 @@ private slots:
 
     void on_menu_vpn_settings_triggered();
 
-    void on_menu_hotkey_settings_triggered();
+    void on_menu_preset_settings_triggered();
+
+    void on_menu_otp_manager_triggered();
+
+    void on_menu_integration_settings_triggered();
 
     void on_menu_add_from_input_triggered();
 
     void on_menu_add_from_clipboard_triggered();
 
     void on_menu_clone_triggered();
+
+    void on_menu_pin_triggered();
 
     void on_menu_delete_repeat_triggered();
 
@@ -156,6 +223,8 @@ private slots:
 
     void on_menu_remove_invalid_triggered();
 
+    void on_menu_remove_insecure_triggered();
+
     void on_menu_resolve_selected_triggered();
 
     void on_menu_resolve_domain_triggered();
@@ -166,131 +235,283 @@ private slots:
 
     void on_profilesTableView_customContextMenuRequested(const QPoint &pos);
 
+    void showProfilesContextMenu(const QPoint &pos);
+
+    void on_menu_server_aboutToHide();
+
+    void on_menu_edit_triggered();
+
+    void on_menu_find_warp_endpoint_triggered();
+
+    void on_menu_add_subscription_triggered();
+
     void on_tabWidget_currentChanged(int index);
 
     void on_tabWidget_customContextMenuRequested(const QPoint& p);
 
 private:
     Ui::MainWindow *ui;
+    QElapsedTimer sinceWindowDeactivated;
     ProfilesTableModel *profilesTableModel = nullptr;
-    QSystemTrayIcon *tray;
-    QMenu *trayServerMenu = nullptr;
-    int trayServerPage = 0;
-    QShortcut *shortcut_esc = new QShortcut(QKeySequence::Cancel, this);
-    //
+
+    ProfilesFilterProxyModel *profilesFilterModel = nullptr;
+    TrayIcon *tray = nullptr;
+    QMenu *trayMenu = nullptr;
+    QAction *trayStatusAction = nullptr;
+    QAction *trayConnectAction = nullptr;
+    QAction *trayProfileAction = nullptr;
+    QAction *trayRoutingAction = nullptr;
+    QPointer<TrayProfileSelector> traySelector;
+    void openTraySelector(bool routing);
+    QPointer<TrayOtpCodes> trayOtpCodes;
+    void openTrayOtpCodes();
+    void setupTrayMenu();
+    // DBusMenu may never send aboutToShow, so state changes call this instead.
+    void refreshTrayMenu();
     QThreadPool *parallelCoreCallPool = new QThreadPool(this);
-    std::atomic<bool> stopSpeedtest = false;
-    QMutex speedtestRunning;
-    std::atomic<bool> currentUnderTest = false;
-    // True while speedtest_current_group works (it holds speedtestRunning). The core has one
-    // shared SpeedTest progress slot, so the traffic watchdog must not use SpeedTest meanwhile.
-    std::atomic<bool> groupSpeedtestActive = false;
-    // True while the traffic watchdog's download probe (a SpeedTest call) is in flight; a group
-    // test waits for it so the probe cannot reset the core's progress slot in the middle of the test.
-    std::atomic<bool> trafficDownloadProbeActive = false;
-    //
-    Configs_sys::CoreProcess *core_process = nullptr;
-    QMutex coreProcessMutex; // serializes core_process init (DS_cores) vs IPC newConnection (UI)
-    QLocalServer *core_server = nullptr;
-    bool rpc_started = false;
-    QMutex defaultClientMutex;
-    qint64 vpn_pid = 0;
-    //
+    // Engine::host()'s objects, in mainwindow_engine_control.cpp.
+    Engine::ConnectionManager *connection() const;
+    Engine::CoreSupervisor *supervisor() const;
+    Engine::TestRunner *tests() const;
+    Engine::VpnAuthController *vpnAuth() const;
+    Engine::ExitController *exitController() const;
     QTextDocument *qvLogDocument = new QTextDocument(this);
-    //
     QString title_error;
-    int icon_status = -1;
-    std::shared_ptr<Configs::Profile> running;
+    std::optional<Icon::TrayIconStatus> icon_status;
     QString traffic_update_cache;
     qint64 last_test_time = 0;
-    //
     bool select_mode = false;
-    QMutex mu_starting;
-    QMutex mu_stopping;
-    QMutex mu_exit;
-    int exit_reason = 0;
-    //
+    // Esc leaves select mode; enabled only meanwhile, so the profile table keeps Esc for clearing its selection.
+    QShortcut *shortcut_select_cancel = nullptr;
+    void finish_select_mode(int profileId);
+    ExitReason exit_reason = ExitReason::None;
+    // Set by request_unattended_exit: no dialog during the teardown, and a restart stays in the tray when the window was hidden.
+    bool m_exitUnattended = false;
+    bool m_exitKeepTray = false;
     QMutex mu_download_update;
-    //
-    QMutex connectionListMu;
-    //
+    QMutex mu_download_dashboard;
+    class ConnectionsTreeModel *connectionsModel = nullptr;
+    class ConnectionsTreeFilterProxyModel *connectionsFilterModel = nullptr;
+    class ConnectionsFilterHeader *connectionFilterHeader = nullptr;
+    class ConnectionCloseDelegate *connectionCloseDelegate = nullptr;
+    QHash<QString, bool> m_processExpanded; // per-process choices; the rest follow m_processesExpandedByDefault
+    bool m_processesExpandedByDefault = false;
+    QTimer *connectionFilterDebounce = nullptr;
+    QToolButton *connectionExpandButton = nullptr;
+    QToolButton *connectionCloseAllButton = nullptr;
+    QToolButton *profileFilterButton = nullptr;
+    QIcon connectionCloseIcon;
+    QIcon connectionExpandIcon;
+    QIcon connectionCollapseIcon;
     int toolTipID;
-    //
-    SpeedWidget *speedChartWidget;
-    //
-    // for data view
-    QDateTime lastUpdated = QDateTime::currentDateTime();
-    DataViewHtmlGenerator dataViewHtmlGenerator_;
+    class LiveChart *trafficChart = nullptr;
+    QList<Stats::TrafficLine> m_trafficLines;
+    // Route, aux and "other" lines summed into Proxy because the graph shows only Proxy and Direct.
+    bool m_trafficFolded = false;
+    QTimer *m_trafficGraphSaveDebounce = nullptr;
+    QAction *m_trafficStatsChartAction = nullptr;
+    using LiveRates = Engine::LiveRates;
+    class RuntimeStatsWidget *runtimeStatsWidget = nullptr;
+    std::atomic<qint64> lastUpdatedMs = QDateTime::currentMSecsSinceEpoch();
+    std::atomic<bool> m_dataViewFlushQueued = false;
+    DataViewGenerator dataViewGenerator_;
+    QTimer *m_testSummaryTimer = nullptr;
+    // The panel the running test seeded last; its summary is read back from the profiles when the run ends.
+    struct TestPanelSeed {
+        Engine::TestKind kind = Engine::TestKind::Latency;
+        QList<int> profileIds;
+        int total = 0;
+        qint64 sinceSecs = 0;
+    };
+    QMutex m_testPanelMu;
+    TestPanelSeed m_testPanel;
+    class BusySpinner *m_statusSpinner = nullptr;
 
-    // shortcuts
+    std::optional<DataViewGenerator::TestSummary> testSummary();
+
+    void stopStatusSpinner();
+
     QList<QShortcut*> hiddenMenuShortcuts;
+    GlobalHotkeys *globalHotkeys = nullptr;
 
-    QStringList remoteRouteProfiles;
-    QMutex mu_remoteRouteProfiles;
-
-    // search
-    bool searchEnabled = false;
     QString addressFilterString;
     QString nameFilterString;
     QString typeFilterString;
-    QString countryFilterString;
+    QString testFilterString;
 
-    // log
-    QStringList includeKeywords;
-    QStringList excludeKeywords;
-    QRegularExpression includeCombined;
-    QRegularExpression excludeCombined;
+    QTimer *m_filterRefreshDebounce = nullptr;
+
+    // The group whose dragged column widths are not in the database yet.
+    std::shared_ptr<Configs::Group> m_columnWidthGroup;
+    QTimer *m_columnWidthSave = nullptr;
+    void saveColumnWidths();
+
+    bool m_profilesTableHadFocus = false;
+    int m_profilesScrollValue = 0;
+
+    QRegularExpression logHidePattern;
     QMutex logMutex;
     QQueue<QString> logQueue;
     QWaitCondition logWaiter;
+    Qv2ray::ui::SyntaxHighlighter *logHighlighter = nullptr;
+
+    QMutex logPendingMutex;
+    QString logPendingText;
+    bool logFlushScheduled = false;
+
+    // UI-thread view state. m_logLines is what the view renders (capped at max_log_line);
+    // while the user is scrolled up, arrivals wait in m_logHeld so the view stays frozen.
+    struct LogLine {
+        QString text;
+        Qv2ray::ui::LogLevel level{};
+        int gutter = 0;
+        bool visible = true;
+    };
+    std::deque<LogLine> m_logLines;
+    std::deque<QString> m_logHeld;
+    bool m_logFollow = true;
+    QRegularExpression m_logSearch;
+    // One bit per LogLevel: what the chips select, and what the view is filtered by (all while the bar is hidden).
+    quint8 m_logLevelChoice = 0x0F;
+    quint8 m_logLevelFilter = 0x0F;
+    std::array<int, 4> m_logLevelCounts{};
+    std::array<QToolButton *, 4> logLevelChips{};
+    QTimer *m_logSearchDebounce = nullptr;
+    QToolButton *logFilterButton = nullptr;
+    QToolButton *logJumpLatestButton = nullptr;
 
     void append_log(const QString &log);
 
     void log_process_loop();
 
-    bool should_print_log(const QString &log);
+    // UI thread only.
+    void flush_log_batch();
+
+    void setupLogView();
+
+    void setupThemedIcons();
+
+    void pushLogLine(QString &&text);
+
+    [[nodiscard]] bool logLineVisible(const LogLine &line) const;
+
+    void refreshLogLevelChips();
+
+    void releaseHeldLogs();
+
+    // Caps both queues at max_log_line; returns how many dropped lines were visible (rendered blocks).
+    int trimLogLines();
+
+    void rebuildLogView();
+
+    void applyLogSearch();
+
+    void setLogFilterVisible(bool visible);
+
+    void updateLogStatus();
 
     void updateLogFilterFields();
 
-    QList<int> filterProfilesList(const QList<int>& profileIDs);
+    void setLogHighlighter(bool darkMode);
+
+    void applyProfileFilters();
 
     QList<int> get_now_selected_list();
+    void refresh_startstop_button();
+    void refresh_window_title();
+    void refresh_tray_tooltip();
+    void refresh_pin_action();
+    void refresh_action_states();
+
+    // The one selected profile when it is a WARP profile, else nullptr.
+    std::shared_ptr<Configs::Profile> warpFinderTarget();
+
+    void applyFoundWarpEndpoint(int profileId, const Configs::IpListEntry &entry, bool junk, bool http2);
+
+    // View slots of ConnectionManager and VpnAuthController, in mainwindow_view.cpp.
+    void showRestartReasons();
+
+    void showVpnEndpointStatus(const QString &summary, const QString &detail, bool problem);
+
+    static QString restartReasonText(Engine::RestartReason reason);
 
     QList<int> get_selected_or_group();
 
-    void set_system_proxy(bool mustDisable);
-
     void saveProfileFocusState();
 
-    void restoreProfileFocusState();
+    void restoreProfileFocusState(RefreshAnchor anchor);
+
+    void selectProfileRows(const QList<int> &rows);
+
+    void focusProfilesTable(bool selectFirst);
+
+    void show_running_profile();
+
+    // Switches to the profile's group, selects it, scrolls to it if needed and pulses its row.
+    void show_profile(int profileId);
 
     void clearUnavailableProfiles(bool confirm = true, QList<int> profileIDs = {});
 
+    // Returns how many profiles it cleared.
+    int clear_test_results(const QList<int> &profileIds);
+
+    // Geometry, size and splitter into the settings, unsaved.
+    void saveWindowState();
+
+    void request_unattended_exit(ExitReason reason);
+
+    // Runs after the user confirmed; title heads the warning when Engine::GroupService refuses.
+    void delete_group(int gid, const QString &title);
+
+    // Anchored to a strip scroll arrow, or under the strip when anchor is null.
+    void show_group_list(QWidget *anchor = nullptr);
+
+    void setup_group_tab_scrolling();
+
     void dialog_message_impl(MwMessage cmd, const QStringList &args);
+
+    // The SettingsSchema Ui bits in effects, for a settings commit.
+    void applySettingsUi(quint32 effects);
 
     void handle_deeplink_impl(const QString &url);
 
-    void handle_addsub(const QString &url, const QString &name, bool autoUpdate);
+    void handle_addsub(const QString &url, const QString &name);
 
-    // Routes user-supplied text: throne:// links go to the deeplink handler, the
-    // rest to the subscription/profile importer.
+    void handle_import_route(const QString &url);
+
+    void handle_add_remote_routes(const QString &url);
+
+    void openRouteProfileEditor(int routeId);
+
     void import_or_handle_deeplink(const QString &text);
 
+    void import_text(const QString &text);
+
     void refresh_proxy_list_column_size();
+
+    [[nodiscard]] bool profileRowsNeedRefit(const QList<int> &ids) const;
+
+    void editProfileColumnOrder();
+
+    void refresh_sort_indicator();
+
+    // Keeps the current group sorted by `action` from now on.
+    void sortCurrentGroup(GroupSortAction action);
+
+    void restoreOriginalOrder();
 
     void refresh_proxy_list_impl(const QList<int> &ids = {}, bool mayNeedReset = false);
 
     void refresh_proxy_list_impl_refresh_data(const QList<int>& ids = {}, bool mayNeedReset = false);
 
-    bool sortGroupUsingSavedPreference(const std::shared_ptr<Configs::Group>& group, bool waitForLock = false);
-
-    void refreshProfileAfterTest(int profileId);
-
-    void updateProfileSortIndicator(const std::shared_ptr<Configs::Group>& group);
-
-    void updateAutoSwitchSelectionUi();
+    // Replaces each server domain with the first address the core's dns-direct returns.
+    void resolve_profile_domains(const QList<std::shared_ptr<Configs::Profile>> &profiles, const std::function<void()> &onFinished);
 
     void parseQrImage(const QPixmap *image);
+
+    void importFromFiles(const QStringList &paths);
+
+    void trayClickEvent();
 
     void keyPressEvent(QKeyEvent *event) override;
 
@@ -298,7 +519,11 @@ private:
 
     void changeEvent(QEvent *event) override;
 
-    void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
+
+    void hideEvent(QHideEvent *event) override;
+
+    void syncConnectionViewState();
 
     void dragEnterEvent(QDragEnterEvent *event);
 
@@ -306,16 +531,28 @@ private:
 
     void applyLogBrowserFont();
 
-    // Debounced refresh_proxy_list trigger for font/theme/resize events.
+    void applyTopBarMetrics();
+    bool usesTightLabels() const;
+
+    QSize designMinimumSize;
+
     QTimer *m_proxyListRefreshDebounce = nullptr;
-    bool m_applyingProfileColumnWidths = false;
     void scheduleProxyListRefresh();
 
-    //
+    bool m_adjustingColumns = false;
+    bool m_columnRefitQueued = false;
+    // Held back while hidden or minimized; showEvent and the restore's WindowStateChange run it.
+    bool m_columnRefitPending = false;
 
-    void HotkeyEvent(const QString &key);
+    void HotkeyEvent(const QString &id);
+
+    void toggle_connection();
+
+    void toggle_tun();
 
     void RegisterHiddenMenuShortcuts(bool unregister = false);
+    void registerMenuShortcuts(QMenu *menu, QSet<QKeySequence> &claimed);
+    void collectMenuShortcuts(QMenu *menu, QSet<QKeySequence> &out);
 
     void setActionsData();
 
@@ -323,82 +560,163 @@ private:
 
     void loadShortcuts();
 
-    // rpc
+    QPointer<CommandPalette> commandPalette;
+    QAction *commandPaletteAction = nullptr;
+    QHash<QString, QAction *> settingsDialogOpeners;
 
-    void setup_rpc(QLocalSocket *socket);
+    void setupCommandPalette();
 
-    bool verify_core_pid(QLocalSocket *socket);
+    void createCommandPalette();
 
-    void urltest_current_group(const QList<int>& profileIDs);
+    void fillPaletteSettings();
 
-    void iptest_current_group(const QList<int>& profileIDs);
+    void showCommandPalette();
 
-    void stopTests();
+    void revealSetting(const SettingsIndex::Item &item);
 
-    void runURLTest(const QString& config, const QString& xrayConfig, bool useDefault, const QStringList& outboundTags, const QMap<QString, int>& tag2entID, int entID = -1);
-
-    void runIPTest(const QString& config, const QString& xrayConfig, bool useDefault, const QStringList& outboundTags, const QMap<QString, int>& tag2entID, int entID = -1);
+    // Takes or frees the one-settings-dialog slot (dialog_is_using) and lets an open command palette catch up.
+    void setDialogInUse(bool inUse);
 
     void url_test_current();
 
-    bool healthCheckCurrentProfile(const std::shared_ptr<Configs::Profile>& ent, QString& error, int& latency);
+    void show_startstop_menu();
 
-    // Best selected Auto server, excluding tried IDs: measured speed first, then lowest
-    // latency, then untested ones in group order. Servers with a failed test are skipped.
-    std::shared_ptr<Configs::Profile> selectAutoSwitchCandidate(const std::shared_ptr<Configs::Group>& group, const QSet<int>& triedIds) const;
+    void confirm_disable_kill_switch();
 
-    // Product of download and upload speeds from the last test; 0 if the result is unusable.
-    long double profileSpeedProduct(const std::shared_ptr<Configs::Profile>& ent) const;
+    QPointer<QMessageBox> m_killSwitchDialog;
+    // The last box each EnginePolicy method opened, keyed by the method's name; at most one is open per method.
+    QHash<QString, QPointer<QMessageBox>> m_policyBoxes;
 
-    // Periodic timer target: speed-test the running (or current) group, then evaluate a switch.
-    void autoSpeedTestAndSwitch();
-
-    // If auto-switch is enabled, switch to an eligible peer whose download*upload product
-    // beats the running server by at least auto_switch_speed_threshold percent.
-    void autoSwitchBySpeed();
-
-    QTimer* TM_traffic_watchdog = nullptr;
-    std::atomic<bool> trafficWatchdogRunning = false;
-    // Consecutive failed watchdog rounds for trafficWatchdogProfileId; a server
-    // is marked broken only after kTrafficWatchdogFailLimit rounds in a row.
-    static constexpr int kTrafficWatchdogFailLimit = 3;
-    int trafficWatchdogFailures = 0;
-    int trafficWatchdogProfileId = -1;
-    void checkCurrentProfileTraffic();
-    void markProfileBrokenAndSwitch(const std::shared_ptr<Configs::Profile>& profile, const QString& reason);
-
-    // onFinished runs on the UI thread after a non-cancelled batch completes.
-    void speedtest_current_group(const QList<int>& profileIDs, bool testCurrent = false,
-                                 std::function<void()> onFinished = {}, bool silentIfBusy = false);
-
-    void runSpeedTest(const QString& config, const QString& xrayConfig, bool useDefault, bool testCurrent, const QStringList& outboundTags, const QMap<QString, int>& tag2entID, int entID = -1);
-
-    bool set_system_dns(bool set, bool save_set = true);
+    QPointer<DialogVpnAuth> m_vpnAuthDialog;
+    QPointer<DialogIpLists> m_ipListsDialog;
+    QPointer<DialogRuleTester> m_ruleTesterDialog;
+    QHash<int, QString> m_scannerNames;
+    bool m_scannerPanelShown = false;
 
     void CheckUpdate();
 
+    void OpenDashboard();
+
     void setupConnectionList();
 
-    void querySpeedtest(const QMap<QString, int>& tag2entID, bool testCurrent, int entID = -1);
+    void setupTrafficGraph();
 
-    void queryCountryTest(const QMap<QString, int>& tag2entID, bool testCurrent, int entID = -1);
+    void show_traffic_graph_options();
+
+    void setupRoutingMenu();
+
+    void refresh_traffic_graph_settings();
+
+    void setupConnectionSortMenu();
+
+    void onConnectionContextMenu(const QPoint &pos);
+
+    QString routeRuleAppendBlocker() const;
+
+    enum class RuleToggle { Failed, Added, Moved, Removed };
+
+    // Adds rawRule to the target's rules in the current profile, or takes it out when it is already there.
+    RuleToggle toggleRuleInCurrentRoute(const QString &rawRule, const Configs::SimpleTarget &target);
+
+    void setupConnectionFilter();
+
+    void showConnectionOptions(const QToolButton *button);
+
+    void restoreConnectionSort();
+
+    void applyConnectionSort(Stats::ConnectionSort sort);
+
+    void applyConnectionFilters();
+
+    void syncConnectionSourceColumn();
+
+    void syncConnectionExpansion();
+
+    void setConnectionGroupsExpanded(bool expanded);
+
+    bool connectionGroupsExpanded() const;
+
+    void syncConnectionExpandButton();
+
+    void closeConnections(const QStringList &ids);
+
+    QStringList listedConnectionIds() const;
+
+    void refreshConnectionIcons();
+
+    // EnginePolicy, in mainwindow_policy.cpp; reached through EngineHost::policy().
+    void geoAssetMissingCategory(const QString &contextName, const QString &needed, const QString &whichFile) override;
+
+    void confirmGeoAssetDownload(const QString &contextName, std::function<void(bool download)> answered) override;
+
+    void geoAssetDownloadFinished(const QString &error) override;
+
+    void killSwitchProblem() override;
+
+    void killSwitchProblemResolved() override;
+
+    void extraCoreNotPermitted() override;
+
+    void startFailed(const StartRequest &request, StartOutcome outcome, const QString &title, const QString &error) override;
+
+    void strictRouteUnavailable(const QString &error) override;
+
+    void offerCoreReset(const QString &error, std::function<void(bool reset)> answered) override;
+
+    void offerLeftoverTunAdapterRetry(const QString &error, std::function<void(bool retry)> answered) override;
+
+    void stopFailed(const QString &error) override;
+
+    Engine::SlowOperation slowOperation(Engine::SlowOperationKind kind, int delayMs) override;
+
+    bool requestCorePrivileges(bool confirmed) override;
+
+    void systemProxyNeedsMixedInbound() override;
+
+    bool vpnPromptOpen() const override;
+
+    void vpnChallenge(const VpnAuthChallenge &challenge) override;
+
+    void vpnCredentialsRejected(int profileId, const VpnAuthChallenge &challenge,
+                                const std::function<void(const QString &username, const QString &password)> &retryWith) override;
+
+    void offerVpnSignInRestart(const QString &endpointName, const QString &error,
+                               std::function<void(bool restart)> answered) override;
+
+    void vpnChallengesCleared() override;
+
+    void settingsNeedTunRestart() override;
+
+    bool confirmRestartProgram() override;
+
+    void testSessionBusy(const QString &text) override;
+
+    void exitProgram(ExitReason reason, bool unattended) override;
+
+    // TestObserver, in mainwindow_view.cpp; synchronous, so a panel seed never lands after the next session's clear.
+    void testPanelSeeded(Engine::TestKind kind, int totalProfiles, const QList<int> &profileIds) override;
+
+    void testProgressed(const Engine::TestOutcome &outcome) override;
+
+    void testPanelsCleared(bool interactive) override;
+
+    void testViewChanged(bool force) override;
+
+    void speedTestProgress(const QString &profileName, const libcore::SpeedTestResult &result) override;
+
+    void testedProfilesChanged(const QList<int> &profileIds) override;
 
 protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
-
-#endif // MW_INTERFACE
 };
 
 inline MainWindow *GetMainWindow() {
-    return (MainWindow *) mainwindow;
+    return qobject_cast<MainWindow *>(mainwindow);
 }
 
-void UI_InitMainWindow();
+MainWindow *UI_InitMainWindow();
 
 #ifdef Q_OS_LINUX
-/*
- * Proxy class for interface org.freedesktop.portal.Request
- */
 class OrgFreedesktopPortalRequestInterface : public QDBusAbstractInterface
 {
     Q_OBJECT
@@ -417,7 +735,7 @@ public Q_SLOTS:
         return asyncCallWithArgumentList(QStringLiteral("Close"), argumentList);
     }
 
-Q_SIGNALS: // SIGNALS
+Q_SIGNALS:
     void Response(uint response, QVariantMap results);
 };
 

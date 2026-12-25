@@ -2,23 +2,30 @@
 
 #include <QString>
 
-// Registration of the "throne://" URL scheme with the OS.
-//
-// The app is distributed as a portable zip, so there is no installer step and
-// the executable path changes whenever the user moves or updates the folder.
-// Registration therefore runs at startup, needs no elevation, and self-heals:
-// we keep a mirror of the last-written state in settings (url_scheme_mirror)
-// and only touch the OS when the current desired state differs from it.
+// Portable install: the exe path moves, so registration re-runs at startup and is diffed against the settings mirrors (url_scheme_mirror, file_assoc_mirror).
 
-// Per-platform: an opaque string identifying the registration for the current
-// install location (e.g. the launch command on Windows, the exec target on
-// Linux, the bundle path on macOS). Compared against the stored mirror.
-// Returns empty if the scheme cannot be registered in the current environment.
-QString UrlScheme_DesiredState();
+enum class Association { Links, ConfigFiles };
 
-// Per-platform: (re)write the OS registration for the current install location.
-void UrlScheme_Apply();
+// Opaque per-platform state, revision-prefixed so that adding entries re-registers installs that never moved; empty when unsupported.
+QString UrlScheme_DesiredState(Association a);
 
-// Common: register only if the desired state differs from the stored mirror,
-// then update the mirror. A no-op when nothing changed.
+// Per-platform: whether the OS registration still points at this install; the mirror cannot see another install taking the shared entries over.
+bool UrlScheme_IsCurrent(Association a);
+
+void UrlScheme_Apply(Association a);
+
+// Per-platform inverse of Apply(): drops only what we wrote, leaving associations owned by other apps alone.
+void UrlScheme_Remove(Association a);
+
+// Per-platform default of url_scheme_auto_register; false for a portable copy, whose entries would outlive its folder.
+bool UrlScheme_AutoRegisterByDefault();
+
+bool UrlScheme_IsSupported(Association a);
+
+// Startup path; an association is skipped entirely while its auto registration is off.
 void UrlScheme_RegisterIfNeeded();
+
+// Basic Settings buttons; both move the mirror so startup neither redoes nor undoes them, and Uninstall also turns auto registration off.
+bool UrlScheme_Install(Association a);
+
+void UrlScheme_Uninstall(Association a);

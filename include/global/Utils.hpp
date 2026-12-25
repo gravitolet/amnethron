@@ -1,10 +1,11 @@
 // DO NOT INCLUDE THIS
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <QObject>
-#include <QList>
+#include <QDir>
 #include <QString>
 #include <QStringList>
 #include <QDebug>
@@ -13,9 +14,7 @@
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 #include <QStyleHints>
 #endif
-//
 
-// OS
 enum osType
 {
     unknown = 0,
@@ -38,92 +37,54 @@ inline osType getOS()
     return unknown;
 }
 
-inline QString getOSString() {
-    auto os = getOS();
-    if (os == Linux) {
-        return "Linux";
-    }
-    if (os == Darwin) {
-        return "Darwin";
-    }
-    if (os == Windows) {
-        return "Windows";
-    }
-    if (os == unknown) {
-        return "Unknown";
-    }
-    return "Unknown";
-}
-
 inline QString software_name;
 inline QString software_core_name;
 
-// MainWindow functions
+// Epoch-seconds, set once in main().
+inline qint64 appStartEpoch = 0;
+
 class QWidget;
 inline QWidget *mainwindow;
-inline std::function<void(QString)> MW_show_log;
 
-// Commands delivered to the main window from anywhere in the app via
-// MW_dialog_message. The accompanying QStringList carries command-specific
-// arguments; recognized tokens live in the MwArg namespace below.
+// Thread-safe and never throws; without a sink the line only reaches the log file.
+void MW_show_log(const QString &line);
+
+void SetUserLogSink(std::function<void(const QString &)> sink);
+
 enum class MwMessage {
-    UpdateSettings,       // settings were edited; args: MwArg settings-change tokens
-    RestartProgram,       // restart the whole application
-    Raise,                // bring the main window to the front
-    UpdateShortcuts,      // global hotkeys were reconfigured
-    ProfileChanged,       // a profile was saved; arg MwArg::RestartProxy when it is running
-    GroupsChanged,        // groups were added/removed/edited; refresh the group tabs
-    SubscriptionFinished, // a subscription import finished; arg MwArg::Quiet to skip the count line
-    SubscriptionNewGroup, // the updater created a new group
-    CoreCrashed,          // the external core process died
-    CoreStarted,          // the core came up; args: { startedProfileId }
+    RestartProgram,
+    Raise,
 };
 
-// String tokens carried in a MwMessage's argument list.
-namespace MwArg {
-    // UpdateSettings: which settings changed. Each controls what gets reloaded
-    // and whether restarting the proxy/tun/program is offered.
-    inline const QString Route        = QStringLiteral("route");
-    inline const QString Vpn          = QStringLiteral("vpn");
-    inline const QString NeedRestart  = QStringLiteral("needRestart");
-    inline const QString ChoosePort   = QStringLiteral("choosePort");
-    inline const QString DisableTray  = QStringLiteral("disableTray");
-    inline const QString SystemDns    = QStringLiteral("systemDns");
-    inline const QString TrayIcon     = QStringLiteral("trayIcon");
-    inline const QString MaxLogLines  = QStringLiteral("maxLogLines");
-    inline const QString DisableAdmin = QStringLiteral("disableAdmin");
-    // ProfileChanged: the saved profile is the running one, so offer a proxy restart.
-    inline const QString RestartProxy = QStringLiteral("restartProxy");
-    // SubscriptionFinished: a detailed diff was already logged, so skip the import-count line.
-    inline const QString Quiet        = QStringLiteral("quiet");
-}
+// Thread-safe; dropped while no sink is installed.
+void MW_dialog_message(MwMessage cmd, const QStringList &args);
 
-inline std::function<void(MwMessage, QStringList)> MW_dialog_message;
-inline std::function<void(const QList<int>&)> MW_speedtest_profiles;
-// Handles a "throne://" deeplink. Set by MainWindow; marshals to the UI thread.
+void SetDialogMessageSink(std::function<void(MwMessage, const QStringList &)> sink);
+
+// Set by MainWindow; marshals to the UI thread.
 inline std::function<void(QString)> MW_handle_deeplink;
 
-// Deeplink plumbing (see Utils.cpp). Delivery channels feed URLs in here; the
-// pending buffer covers URLs that arrive before the main window exists.
+// Set by MainWindow; marshals to the UI thread.
+inline std::function<void(QStringList)> MW_import_files;
+
+// The pending buffer covers URLs arriving before the main window exists.
 QString Deeplink_ExtractFromArgs(const QStringList &args);
 void Deeplink_Submit(const QString &url);
 void Deeplink_FlushPending();
+QString Deeplink_TakePending();
 
-// Dispatchers
+// Paths may be given either as a plain path or as a file:// URL.
+QStringList LaunchFiles_ExtractFromArgs(const QStringList &args, const QDir &launchDir);
+void LaunchFiles_Submit(const QStringList &paths);
+void LaunchFiles_FlushPending();
+QStringList LaunchFiles_TakePending();
+
+// Drops the links and files to import, so a relaunch does not import them again.
+QStringList LaunchArgs_WithoutPayload(const QStringList &args);
 
 class QThread;
 inline QThread *DS_cores;
 inline QThread *LogThread;
-
-// Timers
-
-class QTimer;
-inline QTimer *TM_auto_update_subsctiption;
-inline std::function<void(int)> TM_auto_update_subsctiption_Reset_Minute;
-inline QTimer *TM_auto_speedtest;
-inline std::function<void(int)> TM_auto_speedtest_Reset_Minute;
-
-// String
 
 #define FIRST_OR_SECOND(a, b) a.isEmpty() ? b : a
 
@@ -131,29 +92,23 @@ inline const QString UNICODE_LRO = QString::fromUtf8(QByteArray::fromHex("E280AD
 
 #define Int2String(num) QString::number(num)
 
-inline QString SubStrBefore(QString str, const QString &sub) {
-    if (!str.contains(sub)) return str;
-    return str.left(str.indexOf(sub));
+inline QString SubStrBefore(const QString &str, const QString &sub) {
+    const qsizetype pos = str.indexOf(sub);
+    return pos == -1 ? str : str.left(pos);
 }
 
-inline QString SubStrAfter(QString str, const QString &sub) {
-    if (!str.contains(sub)) return str;
-    return str.right(str.length() - str.indexOf(sub) - sub.length());
+inline QString SubStrAfter(const QString &str, const QString &sub) {
+    const qsizetype pos = str.indexOf(sub);
+    return pos == -1 ? str : str.right(str.length() - pos - sub.length());
 }
 
 QString QStringList2Command(const QStringList &list);
 
 QStringList SplitLines(const QString &_string);
 
-QStringList SplitLinesSkipSharp(const QString &_string, int maxLine = 0);
-
 QStringList SplitAndTrim(const QString& raw, const QString& seperator, bool keepEmpty = true);
 
-// Base64
-
 QByteArray DecodeB64IfValid(const QString &input, QByteArray::Base64Options options = QByteArray::Base64Option::Base64Encoding);
-
-// URL
 
 class QUrlQuery;
 
@@ -162,15 +117,6 @@ QString GetQueryValue(const QUrlQuery &q, const QString &key, const QString &def
 QString GetRandomString(int randomStringLength);
 
 quint64 GetRandomUint64();
-
-// Random 127.x.y.z address from the loopback /8. Used to give each internal
-// sing-box <-> xray socks bridge a unique destination so concurrent
-// connections don't share one ephemeral-port pool. On macOS only 127.0.0.1
-// is bound to lo0 by default (other /8 addresses need an `ifconfig alias`),
-// so this falls back to 127.0.0.1 there.
-QString GenRandomLoopback();
-
-// JSON
 
 class QJsonObject;
 class QJsonArray;
@@ -189,6 +135,8 @@ QJsonObject QMapString2QJsonObject(const QMap<QString,QString> &mp);
 
 QList<QString> QListInt2QListString(const QList<int> &list);
 
+QList<int> QStringList2QListInt(const QList<QString> &list);
+
 #define QJSONARRAY_ADD(arr, add) \
     for (const auto &a: (add)) { \
         (arr) += a;              \
@@ -202,13 +150,9 @@ QList<QString> QJsonArray2QListString(const QJsonArray &arr);
 
 QJsonArray QString2QJsonArray(const QString& str);
 
-// Files
-
 QByteArray ReadFile(const QString &path);
 
 QString ReadFileText(const QString &path);
-
-// Validators
 
 bool IsIpAddress(const QString &str);
 
@@ -216,12 +160,10 @@ bool IsIpAddressV4(const QString &str);
 
 bool IsIpAddressV6(const QString &str);
 
-// [2001:4860:4860::8888] -> 2001:4860:4860::8888
 inline QString UnwrapIPV6Host(QString &str) {
     return str.replace("[", "").replace("]", "");
 }
 
-// [2001:4860:4860::8888] or 2001:4860:4860::8888 -> [2001:4860:4860::8888]
 inline QString WrapIPV6Host(QString &str) {
     if (!IsIpAddressV6(str)) return str;
     return "[" + UnwrapIPV6Host(str) + "]";
@@ -238,15 +180,28 @@ inline QString DisplayDest(const QString& dest, QString domain)
     return dest + " (" + domain + ")";
 }
 
-// Format & Misc
+// Returns 0 when no port could be reserved; pass the interface you will bind (Windows rejects the dual-stack any-address with IPv6 off).
+int MkPort(const QString &address = {});
 
-int MkPort();
-
-QList<int> MkManyPorts(int num);
+QList<int> MkManyPorts(int num, const QString &address = "127.0.0.1");
 
 QString DisplayTime(long long time, int formatType = 0);
 
 QString ReadableSize(const qint64 &size);
+
+// Subscription quota: 1024-based with B/KB/MB/GB labels, 2/1/0 decimals below 10/100, trailing zeros dropped ("3.22 GB", "5 GB").
+QString QuotaSize(qint64 bytes);
+
+// "3.22 / 5 GB", "40.1 KB / 50 GB", or "3.22 GB / ∞" when total is 0.
+QString QuotaUsage(qint64 used, qint64 total);
+
+// At most maxGraphemes, so a leading flag emoji is never cut in half; longer names end in "…".
+QString ShortDisplayName(const QString &name, int maxGraphemes = 15);
+
+// steady_clock, so a wall-clock change can't reorder timestamps taken with it.
+inline qint64 MonotonicMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 inline bool InRange(unsigned x, unsigned low, unsigned high) {
     return (low <= x && x <= high);
@@ -256,19 +211,39 @@ inline bool IsValidPort(int port) {
     return InRange(port, 1, 65535);
 }
 
-// UI
+// False under a plain QCoreApplication (headless) or before any app object exists; the helpers below then show nothing.
+bool IsGuiApp();
+
+// Dialogs swallowed because no QApplication exists; headless should keep this at 0.
+int HeadlessDialogCount();
+
+// Logs a HEADLESS-DIALOG line and counts it in HeadlessDialogCount().
+void LogHeadlessDialog(const QString &kind, const QString &title, const QString &text, const QString &defaultValue);
 
 QWidget *GetMessageBoxParent();
 
 int MessageBoxWarning(const QString &title, const QString &text);
 
+// Non-modal and coalescing: a repeat while the box is open only updates its text, so a recurring background failure never stacks windows. UI thread only.
+void ShowPassiveWarning(const QString &title, const QString &text);
+
+// Thread-safe: queues ShowPassiveWarning on the UI thread and returns at once, even when called from the UI thread.
+void PostPassiveWarning(const QString &title, const QString &text);
+
 int MessageBoxInfo(const QString &title, const QString &text);
+
+void MessageBoxScrollable(const QString &title, const QString &text);
+
+int MessageBoxCheck(const QString &title, const QString &text, const QString &checkBoxText, bool &isChecked);
 
 void ActivateWindow(QWidget *w);
 
 void HideWindow(QWidget *w);
 
-//
+QStringList LogFontFamilies(const QString &preferred);
+
+// The family the log view actually renders with.
+QString ResolveLogFontFamily(const QString &preferred);
 
 void runOnUiThread(const std::function<void()> &callback, bool wait = false);
 
@@ -291,6 +266,7 @@ inline void connectOnce(EMITTER *emitter, SIGNAL signal, RECEIVER *receiver, Rec
 void setTimeout(const std::function<void()> &callback, QObject *obj, int timeout = 0);
 
 inline bool isDarkMode() {
+    if (!IsGuiApp()) return false;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     return qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark;
 #endif

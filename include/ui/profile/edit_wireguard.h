@@ -1,8 +1,13 @@
 #pragma once
 
+#include <QPointer>
 #include <QWidget>
 #include "profile_editor.h"
 #include "ui_edit_wireguard.h"
+
+namespace Configs {
+    struct IpListEntry;
+}
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -22,7 +27,18 @@ public:
 
     bool onEnd() override;
 
+    void bindValidation(Validation::Form &form) override;
+
+    bool retarget(const std::shared_ptr<Configs::Profile> &profile) override;
+
 private:
     Ui::EditWireguard *ui;
     std::shared_ptr<Configs::Profile> ent;
+    QPointer<Validation::Form> form;
+
+    void updateWarpFind();
+
+    void findWarpEndpoint();
+
+    void applyWarpEndpoint(const Configs::IpListEntry &entry, bool junk, bool ownAddress);
 };

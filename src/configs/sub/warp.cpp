@@ -1,96 +1,80 @@
-#include <QJsonArray>
-#include <QNetworkAccessManager>
-#include <QNetworkProxy>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <include/configs/sub/warp.h>
+#include <include/api/RPC.h>
 #include <include/global/Configs.hpp>
+#include <include/global/HTTPRequestHelper.hpp>
+#include <QMessageBox>
 #include <QObject>
-#include <utility>
-
 
 namespace Configs_network {
-    std::shared_ptr<warpConfig> genWarpConfig(QString *error, QString privateKey, QString publicKey) {
-        std::shared_ptr<warpConfig> config = std::make_shared<warpConfig>();
+    std::shared_ptr<WarpIdentity> RegisterWarp(const QString &tunnelType, QString *error) {
+        const auto proxy = RequestUsesMixedInbound(false, error) ? MixedInboundProxyUrl() : QString();
+        if (!error->isEmpty()) return nullptr;
 
-        auto OSStr = getOSString();
-        QJsonObject payload = {
-            {"key", publicKey},
-            {"install_id", ""},
-            {"warp_enabled", true},
-            {"tos", QDateTime::currentDateTimeUtc().toString("yyyy-MM-ddTHH:mm:ss.000+00:00")},
-            {"type", OSStr},
-            {"locale", "en_US"},
-        };
-
-        QNetworkRequest request;
-        QNetworkAccessManager accessManager;
-        accessManager.setTransferTimeout(10000);
-        request.setUrl(warpApiURL);
-        if (Configs::dataManager->settingsRepo->net_use_proxy || Configs::dataManager->settingsRepo->spmode_system_proxy) {
-            if (Configs::dataManager->settingsRepo->started_id < 0) {
-                *error = QObject::tr("Request with proxy but no profile started.");
-                return config;
-            }
-            QNetworkProxy p;
-            p.setType(QNetworkProxy::HttpProxy);
-            p.setHostName(Configs::dataManager->settingsRepo->InboundConnectHost());
-            p.setPort(Configs::dataManager->settingsRepo->inbound_socks_port);
-            if (Configs::dataManager->settingsRepo->inbound_auth) {
-                p.setUser(Configs::dataManager->settingsRepo->inbound_user);
-                p.setPassword(Configs::dataManager->settingsRepo->inbound_pass);
-            }
-            accessManager.setProxy(p);
+        bool rpcOK = false;
+        const auto &settings = Configs::dataManager->settingsRepo;
+        // The dialog validates the delay only for segment.
+        const auto method = settings->warp_api_tls_fragment_method;
+        const auto fallbackDelay = method == QLatin1String("segment") ? settings->warp_api_tls_fragment_fallback_delay.trimmed() : QString();
+        const auto reply = API::defaultClient->WarpRegister(&rpcOK, tunnelType, proxy, settings->warp_api_hosts, method, fallbackDelay);
+        if (!rpcOK) {
+            *error = QObject::tr("Failed to reach the core.");
+            return nullptr;
         }
-        // Set attribute
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-        request.setHeader(QNetworkRequest::KnownHeaders::UserAgentHeader, "WARP for Android");
-        request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-
-        auto _reply = accessManager.post(request, QJsonObject2QString(payload, true).toStdString().c_str());
-        QEventLoop loop;
-        QObject::connect(_reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-        loop.exec();
-
-        if (_reply->error() != QNetworkReply::NoError) {
-            *error = _reply->errorString();
-            return config;
+        if (const auto coreError = reply.error.value_or(""); !coreError.empty()) {
+            *error = QString::fromStdString(coreError);
+            return nullptr;
         }
 
-        auto rawResponse = QString::fromStdString(_reply->readAll().toStdString());
-        auto jsonResp = QString2QJsonObject(rawResponse)["config"].toObject();
-        if (!jsonResp.contains("peers") || !jsonResp["peers"].isArray() || jsonResp["peers"].toArray().empty()) {
-            *error = "Received invalid response: " + rawResponse;
-            return config;
+        auto identity = std::make_shared<WarpIdentity>();
+        identity->deviceId = QString::fromStdString(reply.device_id.value_or(""));
+        identity->token = QString::fromStdString(reply.token.value_or(""));
+        identity->privateKey = QString::fromStdString(reply.private_key.value_or(""));
+        identity->peerPublicKey = QString::fromStdString(reply.peer_public_key.value_or(""));
+        identity->endpoint = QString::fromStdString(reply.endpoint.value_or(""));
+        identity->ipv4 = QString::fromStdString(reply.ipv4.value_or(""));
+        identity->ipv6 = QString::fromStdString(reply.ipv6.value_or(""));
+        for (const auto byte : reply.reserved) identity->reserved << byte;
+        return identity;
+    }
+
+    QStringList GenerateWarpCamouflage(QString &error) {
+        error.clear();
+        bool rpcOK = false;
+        const auto reply = API::defaultClient
+            ? API::defaultClient->GenQuicSignature(&rpcOK, QStringLiteral("www.cloudflare.com"))
+            : libcore::GenQuicSignatureResponse{};
+        error = rpcOK ? QString::fromStdString(reply.error.value_or("")) : QObject::tr("Failed to reach the core.");
+        QStringList packets;
+        for (const auto &packet : reply.packets) packets << QString::fromStdString(packet);
+        if (error.isEmpty() && (packets.isEmpty() || packets.size() > 5 || packets.contains(QString())))
+            error = QObject::tr("The core returned an invalid QUIC signature.");
+        if (!error.isEmpty()) {
+            error = QObject::tr("Failed to generate WARP QUIC signature: %1").arg(error);
+            return {};
+        }
+        return packets;
+    }
+
+    bool ConfirmWarpTerms(QWidget *parent) {
+        const auto &settings = Configs::dataManager->settingsRepo;
+        if (settings->warp_tos_accepted) return true;
+        if (!IsGuiApp()) {
+            LogHeadlessDialog(QStringLiteral("ConfirmWarpTerms"), QStringLiteral("Cloudflare WARP"),
+                              QStringLiteral("Accept the Cloudflare WARP terms of service?"), QStringLiteral("false"));
+            return settings->warp_tos_accepted;
         }
 
-        auto peerObj = jsonResp["peers"].toArray()[0].toObject();
-        if (peerObj.isEmpty()) {
-            *error = "Received invalid response: " + rawResponse;
-            return config;
-        }
+        QMessageBox box(QMessageBox::Question, QObject::tr("Cloudflare WARP"),
+                        QObject::tr("Generating a WARP identity registers a new device with Cloudflare.<br><br>"
+                                    "Do you accept the <a href=\"%1\">Cloudflare WARP terms of service</a>?")
+                            .arg(QStringLiteral("https://www.cloudflare.com/application/terms/")),
+                        QMessageBox::Yes | QMessageBox::No, parent);
+        box.setTextFormat(Qt::RichText);
+        box.setTextInteractionFlags(Qt::TextBrowserInteraction);
+        if (box.exec() != QMessageBox::Yes) return false;
 
-        config->privateKey = std::move(privateKey);
-        if (auto pubKey = peerObj["public_key"].toString(); !pubKey.isEmpty()) {
-            config->publicKey = pubKey;
-        } else {
-            *error = "Received invalid response: " + rawResponse;
-            return config;
-        }
-
-        config->endpoint = peerObj["endpoint"].toObject()["host"].toString();
-        if (config->endpoint.isEmpty()) {
-            config->endpoint = "engage.cloudflareclient.com:2408";
-        }
-
-        auto ifcAddrObj = jsonResp["interface"].toObject()["addresses"].toObject();
-        if (ifcAddrObj.isEmpty()) {
-            *error = "Received invalid response: " + rawResponse;
-            return config;
-        }
-        config->ipv4Address = ifcAddrObj["v4"].toString();
-        config->ipv6Address = ifcAddrObj["v6"].toString();
-
-        return config;
+        settings->warp_tos_accepted = true;
+        settings->Save();
+        return true;
     }
 }

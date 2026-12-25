@@ -11,11 +11,12 @@ import (
 
 	"github.com/Mahdi-zarei/speedtest-go/speedtest"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/protocol/masque"
 	"github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
 
-// What a probe needs from an instance; *boxbox.Box and core/mobile's box handle both satisfy it.
+// What a probe needs from an instance; *boxmain.Box and core/mobile's box handle both satisfy it.
 type Box interface {
 	Context() context.Context
 	Outbound() adapter.OutboundManager
@@ -121,6 +122,7 @@ func normalizeConcurrency(maxConcurrency int) int {
 // One result per tag, in the order given. Cancelling ctx aborts tags not yet started.
 func runBatch[T any](ctx context.Context, i Box, outboundTags []string, maxConcurrency int, probe batchProbe[T]) []*T {
 	outbounds := service.FromContext[adapter.OutboundManager](i.Context())
+	xrayFailures := service.FromContext[XrayFailures](i.Context())
 	resMap := make(map[string]*T, len(outboundTags))
 	var resAccess sync.Mutex
 	limiter := make(chan struct{}, normalizeConcurrency(maxConcurrency))
@@ -150,9 +152,13 @@ func runBatch[T any](ctx context.Context, i Box, outboundTags []string, maxConcu
 			defer func() { <-limiter }()
 
 			outbound, found := outbounds.Outbound(t)
+			err := xrayFailures[t]
 			if !found {
 				// A tag can vanish between building the box and probing it; a panic here is out of reach of the dispatcher's recover.
-				res := probe.fail(t, fmt.Errorf("no outbound with tag %s found", t))
+				err = fmt.Errorf("no outbound with tag %s found", t)
+			}
+			if err != nil {
+				res := probe.fail(t, err)
 				store(t, res)
 				probe.publish(res)
 				return
@@ -229,26 +235,41 @@ func dialerHTTPClient(dial func(ctx context.Context, network, address string) (n
 	}
 }
 
+type liveInstanceKey struct{}
+
+// Marks a batch run on the live instance, whose own DNS already reaches names through its tunnel, cached.
+func LiveInstance(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveInstanceKey{}, true)
+}
+
 // Dials carry a child of the batch context, not the per-request one, so cancelling the batch tears
 // them down -- and so does the closer, leaving none inside the outbound once the probe returns.
-func outboundHTTPClient(ctx context.Context, outbound adapter.Outbound) (*http.Client, func()) {
-	dialCtx, cancelDials := context.WithCancel(ctx)
-	client, closeClient := dialerHTTPClient(func(_ context.Context, network, addr string) (net.Conn, error) {
-		return outbound.DialContext(dialCtx, "tcp", metadata.ParseSocksaddr(addr))
-	}, 0)
+func outboundHTTPClient(ctx context.Context, i Box, tag string, outbound adapter.Outbound) (*http.Client, func()) {
+	dial, cancelDials := outboundDial(ctx, i, tag, outbound)
+	client, closeClient := dialerHTTPClient(dial, 0)
 	return client, func() {
 		cancelDials()
 		closeClient()
 	}
 }
 
-// Endpoint membership, not a type assertion: plain outbounds such as direct also satisfy adapter.Endpoint.
-func tunnelEndpoints(i Box, tag string) []adapter.Endpoint {
+func outboundDial(ctx context.Context, i Box, tag string, outbound adapter.Outbound) (func(ctx context.Context, network, addr string) (net.Conn, error), context.CancelFunc) {
+	dialCtx, cancelDials := context.WithCancel(ctx)
+	dial := func(_ context.Context, network, addr string) (net.Conn, error) {
+		return outbound.DialContext(dialCtx, "tcp", metadata.ParseSocksaddr(addr))
+	}
+	if endpoints := service.FromContext[adapter.EndpointManager](i.Context()); endpoints != nil && ctx.Value(liveInstanceKey{}) == nil {
+		if _, isEndpoint := endpoints.Get(tag); isEndpoint {
+			dial = tunnelResolvingDial(dialCtx, outbound)
+		}
+	}
+	return dial, cancelDials
+}
+
+func walkChain(i Box, tag string, visit func(tag string, outbound adapter.Outbound)) {
 	outbounds := i.Outbound()
-	endpoints := service.FromContext[adapter.EndpointManager](i.Context())
 	visited := make(map[string]bool)
 	pending := []string{tag}
-	var tunnels []adapter.Endpoint
 	for len(pending) > 0 {
 		tag = pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
@@ -260,59 +281,75 @@ func tunnelEndpoints(i Box, tag string) []adapter.Endpoint {
 		if !found {
 			continue
 		}
+		visit(tag, outbound)
+		pending = append(pending, outbound.Dependencies()...)
+	}
+}
+
+// Endpoint membership, not a type assertion: plain outbounds such as direct also satisfy adapter.Endpoint.
+func tunnelEndpoints(i Box, tag string) []adapter.Endpoint {
+	endpoints := service.FromContext[adapter.EndpointManager](i.Context())
+	var tunnels []adapter.Endpoint
+	walkChain(i, tag, func(tag string, _ adapter.Outbound) {
 		if endpoint, isEndpoint := endpoints.Get(tag); isEndpoint {
 			tunnels = append(tunnels, endpoint)
 		}
-		pending = append(pending, outbound.Dependencies()...)
-	}
+	})
 	return tunnels
 }
 
 type tunnelHandshake struct {
 	updated  func() <-chan struct{}
 	snapshot func() (state string, failure string)
+	wait     func(ctx context.Context) error
 }
 
-// OpenVPN and OpenConnect refuse dials until their handshake completes; other tunnels hold them instead.
+// VPN endpoints and MASQUE IP refuse dials until their handshake completes; other tunnels hold them instead.
 func handshakeOf(endpoint adapter.Endpoint) *tunnelHandshake {
 	switch typed := endpoint.(type) {
-	case adapter.OpenVPNEndpoint:
+	case *masque.ClientEndpoint:
+		return &tunnelHandshake{wait: typed.WaitReady}
+	case adapter.VPNEndpoint:
 		return &tunnelHandshake{
 			updated: typed.StatusUpdated,
 			snapshot: func() (string, string) {
-				status := typed.OpenVPNStatus()
-				return status.State, status.Error
-			},
-		}
-	case adapter.OpenConnectEndpoint:
-		return &tunnelHandshake{
-			updated: typed.StatusUpdated,
-			snapshot: func() (string, string) {
-				status := typed.OpenConnectStatus()
-				return status.State, status.Error
+				status := typed.VPNStatus()
+				// IKEv2 and SSTP keep retrying through failed attempts; the last one explains a timeout.
+				if status.Error == "" {
+					return status.State(), status.LastError
+				}
+				return status.State(), status.Error
 			},
 		}
 	}
 	return nil
 }
 
-// Both protocols spell their states the same way.
 func (h *tunnelHandshake) await(ctx context.Context) error {
+	if h.wait != nil {
+		if err := h.wait(ctx); err != nil {
+			return fmt.Errorf("handshake: %w", err)
+		}
+		return nil
+	}
 	for {
 		// Subscribed before the snapshot, so a change in between still wakes us.
 		updated := h.updated()
 		state, failure := h.snapshot()
 		switch state {
-		case adapter.OpenVPNStateConnected:
+		case adapter.VPNStateConnected:
 			return nil
-		case adapter.OpenVPNStateError:
+		case adapter.VPNStateError:
 			return errors.New(failure)
-		case adapter.OpenVPNStateAuthPending:
+		case adapter.VPNStateAuthPending:
 			return errors.New("waiting for authentication")
 		}
 		select {
 		case <-updated:
 		case <-ctx.Done():
+			if failure != "" {
+				return fmt.Errorf("handshake: %w: %s", ctx.Err(), failure)
+			}
 			return fmt.Errorf("handshake: %w", ctx.Err())
 		}
 	}
@@ -333,17 +370,20 @@ func awaitTunnels(ctx context.Context, i Box, tag string) error {
 	return nil
 }
 
-func firstRequestTimeout(i Box, tag string, cold bool, timeout time.Duration) time.Duration {
+// A DNS tunnel opens its session on the first dial whether or not the request is a warm-up.
+func requestTimeouts(i Box, tag string, cold bool, timeout time.Duration) (first, regular time.Duration) {
+	regular, startup := routeProbeTimeout(i, tag, timeout)
+	first = regular + startup
 	if !cold {
-		return timeout
+		return first, regular
 	}
 	for _, endpoint := range tunnelEndpoints(i, tag) {
 		// An awaited tunnel is already up; only the others can still be holding the first dial.
 		if handshakeOf(endpoint) == nil {
-			return timeout + TunnelStartupTimeout
+			return first + TunnelStartupTimeout, regular
 		}
 	}
-	return timeout
+	return first, regular
 }
 
 func getNetDialer(dialer func(ctx context.Context, network string, destination metadata.Socksaddr) (net.Conn, error)) func(ctx context.Context, network string, address string) (net.Conn, error) {

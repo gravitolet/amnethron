@@ -5,23 +5,39 @@ import (
 	"errors"
 	"io"
 	stdlog "log"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ThroneCore/internal/probe"
+	"ThroneCore/internal/xray"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 )
 
 const boxCloseTimeout = 2 * time.Second
+
+// Main boxes past Start and not yet closed; probe boxes are not Instances.
+var runningInstances atomic.Int32
+
+// The last Instance started and not yet closed.
+var activeInstance atomic.Pointer[Instance]
 
 type StartOptions struct {
 	CoreConfig              string
@@ -54,9 +70,10 @@ func (h *boxHandle) Context() context.Context {
 
 type Instance struct {
 	platform PlatformInterface
+	wrapper  *platformInterfaceWrapper
 	handle   *boxHandle
 	cancel   context.CancelFunc
-	xray     *xrayStack
+	xray     *xray.Stack
 
 	pauseManager   pause.Manager
 	outbounds      adapter.OutboundManager
@@ -66,10 +83,24 @@ type Instance struct {
 	cacheFile      adapter.CacheFile
 	urlTestHistory *urltest.HistoryStorage
 	logFactory     log.Factory
+	// The route rules the router was built from, in its order, for TestRoute.
+	routeRules []option.Rule
+
+	interfaceMonitor  tun.DefaultInterfaceMonitor
+	interfaceCallback *list.Element[tun.DefaultInterfaceUpdateCallback]
+	interfaceAccess   sync.Mutex
+	interfaceName     string
+	interfaceIndex    int
+
+	wokeAt          atomic.Int64
+	resetAccess     sync.Mutex
+	resetAt         int64
+	resetNetworkKey string
 
 	stateAccess     sync.Mutex
 	started         bool
 	closed          bool
+	counted         bool
 	localDNSFailure *LocalDNSFailure
 
 	statusAccess      sync.Mutex
@@ -98,37 +129,51 @@ func NewInstance(platform PlatformInterface, options *StartOptions) (*Instance, 
 	}
 	installProtector(platform)
 
-	holder := new(boxContextHolder)
-	xrayStack, err := startMainXray(options, xrayPreparer(options.XrayOutboundDNSStrategy, holder.get))
+	// No Egress: BindToDevice needs CAP_NET_RAW, which an app never has; the protect controller covers the plain dial path.
+	xrayStack := new(xray.Stack)
+	err := xrayStack.Start(xray.StackOptions{
+		NeedXray:    options.NeedXray,
+		Config:      options.XrayConfig,
+		Lazy:        options.XrayLazyStart,
+		Idle:        time.Duration(options.XrayIdleSeconds) * time.Second,
+		FullConfigs: options.xrayFullConfigs,
+		FullIdle:    time.Duration(options.XrayFullIdleSeconds) * time.Second,
+		DNSStrategy: options.XrayOutboundDNSStrategy,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	ctx := newBoxContext(platform, newPlatformInterfaceWrapper(platform))
+	wrapper := newPlatformInterfaceWrapper(platform)
+	ctx := newBoxContext(platform, wrapper)
 	boxOptions, err := parseConfig(ctx, options.CoreConfig)
 	if err != nil {
-		xrayStack.close()
+		xrayStack.Close()
 		return nil, err
 	}
+	probe.CollectXrayProbeRoutes(&boxOptions, options.XrayConfig, options.xrayFullConfigs).Register(ctx)
 	ctx, cancel := context.WithCancel(ctx)
 	urlTestHistory := urltest.NewHistoryStorage()
 	ctx = service.ContextWithPtr(ctx, urlTestHistory)
 	boxInstance, err := box.New(box.Options{
 		Context:           ctx,
 		Options:           boxOptions,
-		PlatformLogWriter: platformLogWriter{},
+		PlatformLogWriter: newPlatformLogWriter(boxOptions.Log),
 	})
 	if err != nil {
 		cancel()
 		urlTestHistory.Close()
-		xrayStack.close()
+		xrayStack.Close()
 		return nil, E.Cause(err, "create service")
 	}
-	// Published before Start, not after: a remote rule-set fetched during Start may already dial
-	// through an Xray outbound, whose resolver needs this box's DNS router (see xraydns).
-	holder.publish(ctx)
-	return &Instance{
+	xrayStack.PublishBoxContext(ctx)
+	var routeRules []option.Rule
+	if boxOptions.Route != nil {
+		routeRules = boxOptions.Route.Rules
+	}
+	instance := &Instance{
 		platform:       platform,
+		wrapper:        wrapper,
 		handle:         &boxHandle{ctx: ctx, Box: boxInstance},
 		cancel:         cancel,
 		xray:           xrayStack,
@@ -140,7 +185,37 @@ func NewInstance(platform PlatformInterface, options *StartOptions) (*Instance, 
 		cacheFile:      service.FromContext[adapter.CacheFile](ctx),
 		urlTestHistory: urlTestHistory,
 		logFactory:     boxInstance.LogFactory(),
-	}, nil
+		routeRules:     routeRules,
+	}
+	instance.watchDefaultInterface(boxInstance.Network().InterfaceMonitor())
+	return instance, nil
+}
+
+// Registered before Start, so the interface the box starts on is recorded rather than taken for a switch.
+func (i *Instance) watchDefaultInterface(monitor tun.DefaultInterfaceMonitor) {
+	if monitor == nil {
+		return
+	}
+	if current := monitor.DefaultInterface(); current != nil {
+		i.interfaceName, i.interfaceIndex = current.Name, current.Index
+	}
+	i.interfaceMonitor = monitor
+	i.interfaceCallback = monitor.RegisterCallback(i.defaultInterfaceUpdated)
+}
+
+// sing-box resets its own connections on every update, but Xray's pooled transports only go stale when the default
+// interface moves to another one; a loss alone, or the same interface coming back, leaves Xray alone.
+func (i *Instance) defaultInterfaceUpdated(defaultInterface *control.Interface, _ int) {
+	if defaultInterface == nil {
+		return
+	}
+	i.interfaceAccess.Lock()
+	switched := i.interfaceName != "" && (i.interfaceName != defaultInterface.Name || i.interfaceIndex != defaultInterface.Index)
+	i.interfaceName, i.interfaceIndex = defaultInterface.Name, defaultInterface.Index
+	i.interfaceAccess.Unlock()
+	if switched {
+		go i.xray.Recycle(xrayRecycleCooldown)
+	}
 }
 
 func (i *Instance) Start() error {
@@ -165,6 +240,16 @@ func (i *Instance) Start() error {
 		_ = i.Close()
 		return E.Cause(err, "start service")
 	}
+	i.stateAccess.Lock()
+	if !i.closed {
+		i.counted = true
+		runningInstances.Add(1)
+		activeInstance.Store(i)
+	}
+	i.stateAccess.Unlock()
+	i.resetAccess.Lock()
+	i.resetNetworkKey = defaultNetworkKey(i.handle.Network())
+	i.resetAccess.Unlock()
 	return nil
 }
 
@@ -188,10 +273,18 @@ func (i *Instance) Close() error {
 		return nil
 	}
 	i.closed = true
+	if i.counted {
+		i.counted = false
+		runningInstances.Add(-1)
+	}
+	activeInstance.CompareAndSwap(i, nil)
 	i.stateAccess.Unlock()
+	if i.interfaceCallback != nil {
+		i.interfaceMonitor.UnregisterCallback(i.interfaceCallback)
+	}
 	err := closeBoxWithTimeout(i.cancel, i.handle.Box, boxCloseTimeout, true)
 	i.urlTestHistory.Close()
-	i.xray.close()
+	i.xray.Close()
 	releaseProtector(i.platform)
 	return err
 }
@@ -209,7 +302,11 @@ func (i *Instance) Pause() {
 }
 
 func (i *Instance) Wake() {
-	if i.running() && i.pauseManager != nil {
+	if !i.running() {
+		return
+	}
+	i.wokeAt.Store(time.Now().UnixNano())
+	if i.pauseManager != nil {
 		i.pauseManager.DeviceWake()
 	}
 }
@@ -227,13 +324,80 @@ func (i *Instance) UpdateWIFIState() {
 	}
 }
 
+// The app resets right after a wake and after a default-network report; a reset this soon after one is that one.
+const automaticResetWindow = 10 * time.Second
+
+// An automatic reset on the default network the last reset found still closes every connection, but leaves WireGuard
+// its flow and Xray its transports: rebinding and recycling them would make a WireGuard peer behind a slow detour
+// start its handshake over after every wake. Any other reset, the user's included, is a full one.
 func (i *Instance) ResetNetwork() {
-	if i.running() {
-		i.handle.Network().ResetNetwork(i.handle.ctx)
+	if !i.running() {
+		return
 	}
+	network := i.handle.Network()
+	key := defaultNetworkKey(network)
+	trigger := max(i.wokeAt.Load(), i.wrapper.reportedAt.Load())
+	now := time.Now().UnixNano()
+	i.resetAccess.Lock()
+	automatic := trigger > i.resetAt && time.Duration(now-trigger) < automaticResetWindow
+	sameNetwork := automatic && key != "" && key == i.resetNetworkKey
+	i.resetAt = now
+	i.resetNetworkKey = key
+	i.resetAccess.Unlock()
+	if sameNetwork {
+		i.resetConnections()
+		return
+	}
+	network.ResetNetwork(i.handle.ctx)
+	i.xray.Recycle(xrayRecycleCooldown)
 }
 
-// boxbox.CloseWithTimeout's semantics: cancel and Close on a goroutine, warn once the timer fires,
+// NetworkManager.ResetNetwork without the WireGuard rebind.
+func (i *Instance) resetConnections() {
+	ctx := i.handle.ctx
+	if i.connections != nil {
+		i.connections.CloseAll()
+	}
+	var listeners []adapter.InterfaceUpdateListener
+	for _, endpoint := range i.handle.Endpoint().Endpoints() {
+		if listener, isListener := endpoint.(adapter.InterfaceUpdateListener); isListener && endpoint.Type() != C.TypeWireGuard {
+			listeners = append(listeners, listener)
+		}
+	}
+	for _, inbound := range i.handle.Inbound().Inbounds() {
+		if listener, isListener := inbound.(adapter.InterfaceUpdateListener); isListener {
+			listeners = append(listeners, listener)
+		}
+	}
+	for _, outbound := range i.handle.Outbound().Outbounds() {
+		if listener, isListener := outbound.(adapter.InterfaceUpdateListener); isListener {
+			listeners = append(listeners, listener)
+		}
+	}
+	for _, listener := range listeners {
+		listener.InterfaceUpdated(ctx)
+	}
+	i.handle.Router().ResetNetwork()
+}
+
+// The default interface's name, index and addresses as the app last reported them; empty when there is none.
+func defaultNetworkKey(network adapter.NetworkManager) string {
+	if network.InterfaceMonitor() == nil {
+		return ""
+	}
+	defaultInterface := network.DefaultNetworkInterface()
+	if defaultInterface == nil {
+		return ""
+	}
+	addresses := make([]string, 0, len(defaultInterface.Addresses))
+	for _, address := range defaultInterface.Addresses {
+		addresses = append(addresses, address.String())
+	}
+	slices.Sort(addresses)
+	return F.ToString(defaultInterface.Name, "/", defaultInterface.Index, "/", strings.Join(addresses, ","))
+}
+
+// boxmain.Box.CloseWithTimeout's semantics: cancel and Close on a goroutine, warn once the timer fires,
 // and only a blocking caller learns the close error.
 func closeBoxWithTimeout(cancel context.CancelFunc, closer io.Closer, timeout time.Duration, block bool) error {
 	start := time.Now()

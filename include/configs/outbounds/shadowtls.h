@@ -4,6 +4,11 @@
 
 namespace Configs
 {
+    namespace Checks {
+        // The core reads version 0 as 1; v2 and v3 authenticate with the server's password.
+        QString ShadowTlsPassword(int version, const QString &password);
+    }
+
     class shadowtls : public outbound
     {
         public:
@@ -23,13 +28,15 @@ namespace Configs
             return tls;
         }
 
-        // baseConfig overrides
         bool ParseFromLink(const QString& link) override;
         bool ParseFromJson(const QJsonObject& object) override;
         QString ExportToLink() override;
         QJsonObject ExportToJson() override;
+        QJsonObject ExportIdentity() override;
         BuildResult Build() override;
 
         QString DisplayType() override;
+
+        void Validate(Validation::Issues &issues) override;
     };
 }

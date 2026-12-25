@@ -6,6 +6,26 @@
 namespace Configs {
     inline QStringList xrayFlows = {"xtls-rprx-vision", "xtls-rprx-vision-udp443"};
 
+    // Xray loads only "none" or an mlkem768x25519plus key string, which encrypts the payload without transport security.
+    inline bool IsVlessEncrypted(const QString& encryption) { return !encryption.isEmpty() && encryption != "none"; }
+
+    namespace Checks {
+        // "none" or mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>.<padding>.<keys>. Also runs the key and padding checks Xray
+        // leaves to outbound start, where one bad string fails the whole instance (#2165).
+        QString XrayVlessEncryption(const QString &encryption);
+
+        // Without VLESS encryption, Vision needs TLS or REALITY directly on the raw network.
+        QString XrayVlessVision(const QString &flow, const QString &encryption, const QString &network, const QString &security);
+
+        // Xray runs XDRIVE only for VLESS with encryption and no flow.
+        QString XrayXDriveEncryption(const QString &encryption, const QString &network);
+        QString XrayXDriveFlow(const QString &flow, const QString &network);
+        // A warning for Mux Off, which Xray overrides on XDRIVE; muxState as xrayMultiplex::getMuxState(): 0 Keep Default, 1 On, 2 Off, 3 Custom.
+        QString XrayXDriveMux(int muxState, const QString &network);
+        // A warning for TCP muxed over XHTTP; multiplex as XrayMuxSettings::Build().
+        QString XrayXHTTPMux(const QJsonObject &multiplex, const QString &network);
+    }
+
     class xrayVless : public outbound {
         public:
         QString uuid;
@@ -29,8 +49,13 @@ namespace Configs {
         QString DisplayType() override {
             return "VLESS (Xray)";
         }
+        SecurityInfo GetSecurity() override;
+        void StripForeignState(Validation::Issues &issues) override;
+        void Validate(Validation::Issues &issues) override;
         bool IsXray() override {
            return true;
         }
+
+        bool HasXrayStream() override { return true; }
     };
 }

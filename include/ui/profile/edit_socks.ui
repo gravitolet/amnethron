@@ -11,13 +11,16 @@
    </rect>
   </property>
   <property name="windowTitle">
-   <string>Form</string>
+   <string notr="true">Form</string>
   </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="3" column="0">
     <widget class="QLabel" name="label_2">
      <property name="text">
       <string>Password</string>
+     </property>
+     <property name="buddy">
+      <cstring>password</cstring>
      </property>
     </widget>
    </item>
@@ -26,12 +29,18 @@
      <property name="text">
       <string>Version</string>
      </property>
+     <property name="buddy">
+      <cstring>version</cstring>
+     </property>
     </widget>
    </item>
    <item row="2" column="0">
     <widget class="QLabel" name="label">
      <property name="text">
       <string>Username</string>
+     </property>
+     <property name="buddy">
+      <cstring>username</cstring>
      </property>
     </widget>
    </item>
@@ -45,18 +54,23 @@
     <widget class="QComboBox" name="version">
      <item>
       <property name="text">
-       <string>5</string>
+       <string notr="true">5</string>
       </property>
      </item>
      <item>
       <property name="text">
-       <string>4</string>
+       <string notr="true">4</string>
       </property>
      </item>
     </widget>
    </item>
   </layout>
  </widget>
+ <tabstops>
+  <tabstop>version</tabstop>
+  <tabstop>username</tabstop>
+  <tabstop>password</tabstop>
+ </tabstops>
  <resources/>
  <connections/>
 </ui>

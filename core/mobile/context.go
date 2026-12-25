@@ -37,9 +37,11 @@ func newBoxContext(platform PlatformInterface, platformInterface adapter.Platfor
 			})
 		}
 	}
+	inboundRegistry := include.InboundRegistry()
+	registerRootTProxy(inboundRegistry, platform)
 	ctx := context.Background()
 	ctx = filemanager.WithDefault(ctx, sWorkingPath, sTempPath, os.Getuid(), os.Getgid())
-	ctx = box.Context(ctx, include.InboundRegistry(), include.OutboundRegistry(), include.EndpointRegistry(), dnsRegistry, include.ServiceRegistry(), include.CertificateProviderRegistry())
+	ctx = box.Context(ctx, inboundRegistry, include.OutboundRegistry(), include.EndpointRegistry(), dnsRegistry, include.ServiceRegistry(), include.CertificateProviderRegistry())
 	ctx = service.ContextWith[deprecated.Manager](ctx, deprecated.NewStderrManager(log.StdLogger()))
 	if platformInterface != nil {
 		ctx = service.ContextWith[adapter.PlatformInterface](ctx, platformInterface)
@@ -47,10 +49,15 @@ func newBoxContext(platform PlatformInterface, platformInterface adapter.Platfor
 	return ctx
 }
 
+// Every box goes through here, like boxmain.Create on the desktop.
 func parseConfig(ctx context.Context, configContent string) (option.Options, error) {
 	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(configContent))
 	if err != nil {
 		return option.Options{}, E.Cause(err, "decode config")
+	}
+	// Otherwise sing-box serves pprof on debug.listen and applies the config's GC and memory limits to this whole process.
+	if options.Experimental != nil {
+		options.Experimental.Debug = nil
 	}
 	return options, nil
 }
@@ -67,6 +74,13 @@ func CheckConfig(coreConfig string) (err error) {
 	options, err := parseConfig(ctx, coreConfig)
 	if err != nil {
 		return err
+	}
+	// On Android box.New loads the whole system CA store through JNI for the default store, and a
+	// check never verifies a peer; user-provided certificates are still loaded and validated.
+	if certificate := options.Certificate; certificate == nil ||
+		(certificate.Store == "" || certificate.Store == C.CertificateStoreSystem) &&
+			len(certificate.Certificate) == 0 && len(certificate.CertificatePath) == 0 && len(certificate.CertificateDirectoryPath) == 0 {
+		options.Certificate = &option.CertificateOptions{Store: C.CertificateStoreNone}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -127,6 +141,10 @@ func (s *platformInterfaceStub) NetworkInterfaces() ([]adapter.NetworkInterface,
 }
 
 func (s *platformInterfaceStub) UnderNetworkExtension() bool {
+	return false
+}
+
+func (s *platformInterfaceStub) UnderAppStore() bool {
 	return false
 }
 
@@ -214,6 +232,14 @@ func (s *platformInterfaceStub) UsePlatformBridge() bool {
 }
 
 func (s *platformInterfaceStub) CreateBridge(options adapter.BridgeOptions) (adapter.BridgeSession, error) {
+	return nil, os.ErrInvalid
+}
+
+func (s *platformInterfaceStub) UsePlatformAutoRedirect() bool {
+	return false
+}
+
+func (s *platformInterfaceStub) CreateAutoRedirect(options adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
 	return nil, os.ErrInvalid
 }
 

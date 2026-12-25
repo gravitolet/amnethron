@@ -1,9 +1,26 @@
 #pragma once
 #include "include/configs/common/Outbound.h"
-#include <QStringList>
 
 namespace Configs
 {
+    // Shared by the WireGuard editors (widget text) and wireguard::Validate (bean fields).
+    namespace Checks {
+        // Three bytes separated by ',', '-', ';' or spaces, optionally in brackets, as the editor, links and WARP generators write them.
+        QString WireguardReserved(const QString &text, QList<int> *bytes = nullptr);
+        // Seconds, or an AmneziaWG range such as 22-30.
+        QString WireguardKeepalive(const QString &text);
+        // n or lo-hi, both uint32.
+        QString AmneziaRange(const QString &text);
+        // S1-S4 caps of sing-wireguard (amnezia/amnezia.go): each padded message stays within 1692 bytes.
+        inline constexpr qint64 kAmneziaPaddingMax[] = {1544, 1600, 1628, 1660};
+        // H1-H4 in order; unset ones are 1, 2, 3 and 4.
+        QString AmneziaHeaders(const QStringList &headers);
+        QString AmneziaHeaderProtection(const QString &key, const QList<qint64> &paddings);
+        QString AmneziaJunkSizes(qint64 jmin, qint64 jmax);
+        // sing-wireguard parseSignature: <b 0xHEX>, <r N>, <rc N>, <rd N>, <dz N>, <t>, <d>, <ds>; text outside tags is ignored.
+        QString AmneziaSignature(const QString &spec);
+    }
+
     class Peer : public baseConfig
     {
         public:
@@ -12,16 +29,16 @@ namespace Configs
         QString public_key;
         QString pre_shared_key;
         QList<int> reserved;
+        // Seconds, or an AmneziaWG 3.0 range such as "22-30".
         QString persistent_keepalive;
-        QStringList allowed_ips;
 
-        // baseConfig overrides
         bool ParseFromLink(const QString& link) override;
         bool ParseFromJson(const QJsonObject& object) override;
         QString ExportToLink() override;
         QJsonObject ExportToJson() override;
         BuildResult Build() override;
 
+        private:
         void WriteKeepalive(QJsonObject& object) const;
     };
 
@@ -36,10 +53,7 @@ namespace Configs
         int worker_count = 0;
         QString udp_timeout;
 
-        // Amnezia (AmneziaWG) options. Mirrors the amnezia_wg object of the
-        // sing-box wireguard endpoint. jc/jmin/jmax and s1-s4 are integers,
-        // h1-h4 (magic headers) and i1-i5 (signature packets) are passed
-        // through verbatim as strings.
+        // AmneziaWG: jc/jmin/jmax and s1-s4 are integers; h1-h4 (magic headers) and i1-i5 (signature packets) are strings.
         bool enable_amnezia = false;
         int jc = 0;
         int jmin = 0;
@@ -58,7 +72,7 @@ namespace Configs
         QString i4;
         QString i5;
 
-        // AmneziaWG v3 options
+        // AmneziaWG 3.0: header_protection_key is a base64 32-byte key; the rest are ranges ("30" or "22-30").
         QString header_protection_key;
         QString content_padding_addition;
         QString rekey_after_time;
@@ -66,14 +80,17 @@ namespace Configs
         QString reject_after_time;
         QString keepalive_timeout;
         QString max_handshake_attempts;
+
+        // AmneziaWG 3.1
         bool random_trailers = false;
         bool disable_cookies = false;
 
-        // baseConfig overrides
         bool ParseFromLink(const QString& link) override;
         bool ParseFromJson(const QJsonObject& object) override;
+        bool ParseFromClash(const clash::Proxies& object) override;
         QString ExportToLink() override;
         QJsonObject ExportToJson() override;
+        QJsonObject ExportIdentity() override;
         BuildResult Build() override;
 
         void SetPort(int newPort) override;
@@ -82,13 +99,20 @@ namespace Configs
         QString GetAddress() override;
         QString DisplayAddress() override;
         QString DisplayType() override;
+        SecurityInfo GetSecurity() override;
         bool IsEndpoint() override;
+
+        void Validate(Validation::Issues& issues) override;
+
+        // The AmneziaWG part of Validate, keyed by amnezia_wg field; it applies only with enable_amnezia.
+        Validation::Issues AmneziaIssues() const;
+
+        // Bare IPs get /32 or /128; the core needs a prefix.
+        void FixAddress();
 
         private:
         QJsonObject AmneziaToJson();
         void AmneziaFromJson(const QJsonObject& object);
-        static QString AmneziaRangeFromJson(const QJsonValue& value);
-        void FixAddress();
     };
 }
 

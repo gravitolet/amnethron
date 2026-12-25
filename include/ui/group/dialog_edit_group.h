@@ -2,10 +2,16 @@
 
 #include <QDialog>
 #include <QHash>
+#include <optional>
 #include "ui_dialog_edit_group.h"
 #include "include/database/entities/Group.h"
+#include "include/engine/EditLocks.h"
 
 class QComboBox;
+
+namespace Validation {
+    class Form;
+}
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -21,10 +27,20 @@ public:
 
     ~DialogEditGroup() override;
 
+    void StartAsSubscription();
+
+    // The accepted edit changed the routing profile the running profile of this group is built with.
+    [[nodiscard]] bool RestartNeeded() const { return restartNeeded; }
+
+    // The accepted edit changed the profile filters of an existing subscription, which apply only when it is fetched again.
+    [[nodiscard]] bool RefreshNeeded() const { return refreshNeeded; }
+
 private:
     Ui::DialogEditGroup *ui;
 
     std::shared_ptr<Configs::Group> ent;
+
+    std::optional<Engine::EditLock> editLock;
 
     struct {
         int front_proxy;
@@ -34,7 +50,18 @@ private:
         int landing_proxy;
     } LANDING;
 
+    int loadedFrontProxy = -1;
+    int loadedLandingProxy = -1;
+
+    Configs::SubscriptionOptions subOptions;
+
+    bool restartNeeded = false;
+
+    bool refreshNeeded = false;
+
     QHash<QString, int> proxyNameToId;
+
+    Validation::Form *form = nullptr;
 
     int resolve_proxy_selection(QComboBox *combo, int fallback) const;
 

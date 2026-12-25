@@ -22,7 +22,6 @@ tags
 .DS_Store
 .directory
 *.debug
-/Makefile*
 *.prl
 *.app
 moc_*.cpp
@@ -88,6 +87,4 @@ out
 /libs
 srslist.h
 .claude
-.claude/skills/
-.tools/
-.qt/
+.qtcreator

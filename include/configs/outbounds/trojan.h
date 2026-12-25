@@ -10,6 +10,7 @@ namespace Configs
     {
         public:
         QString password;
+        QString network;
         std::shared_ptr<TLS> tls = std::make_shared<TLS>();
         std::shared_ptr<Multiplex> multiplex = std::make_shared<Multiplex>();
         std::shared_ptr<Transport> transport = std::make_shared<Transport>();
@@ -38,7 +39,6 @@ namespace Configs
             return transport;
         }
 
-        // baseConfig overrides
         bool ParseFromLink(const QString& link) override;
         bool ParseFromJson(const QJsonObject& object) override;
         bool ParseFromClash(const clash::Proxies& object) override;
@@ -47,5 +47,7 @@ namespace Configs
         BuildResult Build() override;
 
         QString DisplayType() override;
+
+        void Validate(Validation::Issues &issues) override;
     };
 }

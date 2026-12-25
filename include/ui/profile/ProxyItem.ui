@@ -43,10 +43,6 @@
          <verstretch>0</verstretch>
         </sizepolicy>
        </property>
-       <property name="icon">
-        <iconset resource="../../res/Throne.qrc">
-         <normaloff>:/icon/material/swap-horizontal.png</normaloff>:/icon/material/swap-horizontal.png</iconset>
-       </property>
       </widget>
      </item>
      <item>
@@ -56,10 +52,6 @@
          <horstretch>0</horstretch>
          <verstretch>0</verstretch>
         </sizepolicy>
-       </property>
-       <property name="icon">
-        <iconset resource="../../res/Throne.qrc">
-         <normaloff>:/icon/material/delete.png</normaloff>:/icon/material/delete.png</iconset>
        </property>
       </widget>
      </item>
@@ -75,8 +67,8 @@
          <verstretch>0</verstretch>
         </sizepolicy>
        </property>
-       <property name="styleSheet">
-        <string notr="true">color: rgb(102, 102, 102);</string>
+       <property name="colorRole" stdset="0">
+        <string notr="true">muted</string>
        </property>
        <property name="text">
         <string notr="true">地址</string>
@@ -111,8 +103,8 @@
          <verstretch>0</verstretch>
         </sizepolicy>
        </property>
-       <property name="styleSheet">
-        <string notr="true">color: rgb(251, 114, 153);</string>
+       <property name="colorRole" stdset="0">
+        <string notr="true">tag</string>
        </property>
        <property name="text">
         <string notr="true">类型</string>

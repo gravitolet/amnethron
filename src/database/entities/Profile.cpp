@@ -1,6 +1,9 @@
 #include <include/database/entities/Profile.h>
 
-#include "include/database/GroupsRepo.h"
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSet>
+
 #include "include/global/Configs.hpp"
 
 namespace Configs
@@ -18,53 +21,61 @@ namespace Configs
     void Profile::ClearTestResults() {
         test_country.clear();
         ip_out.clear();
+        service_checks.clear();
         latency = 0;
-        is_broken = false;
+        latency_at = 0;
         dl_speed.clear();
         ul_speed.clear();
     }
 
-    QString Profile::DisplayTestResult() const {
-        auto group = dataManager->groupsRepo->GetGroup(gid);
-        if (group == nullptr) return "";
+    void Profile::SetLatency(int ms) {
+        latency = ms;
+        // 0 means "never measured", so a reset must clear the stamp rather than record now.
+        latency_at = ms == 0 ? 0 : QDateTime::currentSecsSinceEpoch();
+    }
+
+    QString Profile::DisplayLatency() const {
+        if (latency == kLatencyConnectOnly) return QObject::tr("Connect OK");
+        if (latency == kLatencyInconclusive) return QObject::tr("Unknown");
+        if (latency < 0) return QObject::tr("Unavailable");
+        return latency > 0 ? QStringLiteral("%1 ms").arg(latency) : QString();
+    }
+
+    QString Profile::DisplayExitIP() const {
         QString result;
-        if (!test_country.isEmpty()) result += UNICODE_LRO + CountryCodeToFlag(test_country) + " ";
-        if (is_broken) {
-            result += "❌ " + QObject::tr("Broken");
-            return result;
+        if (!test_country.isEmpty()) result = CountryCodeToFlag(test_country);
+        if (!ip_out.isEmpty()) {
+            if (!result.isEmpty()) result += ' ';
+            result += ip_out;
         }
-        if (latency < 0) {
-            result = "Unavailable";
-            return result;
-        } else if (latency > 0) {
-            result += QString("%1 ms").arg(latency);
+        return result.isEmpty() ? result : UNICODE_LRO + result;
+    }
+
+    QString Profile::DisplaySpeed() const {
+        QString result;
+        if (!dl_speed.isEmpty()) result = QStringLiteral("↓") + dl_speed;
+        if (!ul_speed.isEmpty()) {
+            if (!result.isEmpty()) result += ' ';
+            result += QStringLiteral("↑") + ul_speed;
         }
-        bool showSpeed = group->test_items_to_show == testShowItems::all || group->test_items_to_show == testShowItems::speedOnly;
-        bool showIP = group->test_items_to_show == testShowItems::all || group->test_items_to_show == testShowItems::ipOnly;
-        if (!dl_speed.isEmpty() && dl_speed != "N/A" && showSpeed) result += " ↓" + dl_speed;
-        if (!ul_speed.isEmpty() && ul_speed != "N/A" && showSpeed) result += " ↑" + ul_speed;
-        if (!ip_out.isEmpty() && showIP) result += " 🌐" + ip_out;
         return result;
     }
 
-    QColor Profile::DisplayLatencyColor() const {
-        if (is_broken) {
-            return Qt::red;
-        }
-        if (latency < 0) {
-            return Qt::darkGray;
-        } else if (latency > 0) {
-            if (latency <= 100) {
-                return Qt::darkGreen;
-            } else if (latency <= 300)
-            {
-                return Qt::darkYellow;
-            } else {
-                return Qt::red;
-            }
-        } else {
-            return {};
-        }
+    QString Profile::DisplayTestResult() const {
+        QString result = DisplayLatency();
+        const auto append = [&result](const QString &value) {
+            if (value.isEmpty()) return;
+            if (!result.isEmpty()) result += ' ';
+            result += value;
+        };
+        append(DisplayExitIP());
+        append(DisplaySpeed());
+        return result;
+    }
+
+    qint64 Profile::ServiceCheckedAt() const {
+        if (service_checks.isEmpty()) return 0;
+        return QJsonDocument::fromJson(service_checks.toUtf8()).object()["at"].toInteger();
     }
 
     QString Profile::DisplayTraffic() const {
@@ -80,6 +91,11 @@ namespace Configs
         QString ProfileFilter_ent_key(const std::shared_ptr<Configs::Profile> &ent, bool ignoreMetadata) {
         auto key = ent->outbound->ExportJsonLink(ignoreMetadata);
         return key;
+    }
+
+    QString ProfileFilter_ent_identity_key(const std::shared_ptr<Configs::Profile> &ent) {
+        auto obj = ent->outbound->ExportIdentity();
+        return ent->type + "|" + QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
     }
 
     void ProfileFilter::Uniq(const QList<std::shared_ptr<Profile>> &in,
@@ -107,18 +123,17 @@ namespace Configs
                                QList<std::shared_ptr<Profile>> &outSrc,
                                QList<std::shared_ptr<Profile>> &outDst,
                                bool ignoreMetadata) {
-        QMap<QString, std::shared_ptr<Profile>> hashMap;
+        QMap<QString, QList<std::shared_ptr<Profile>>> srcByKey;
 
         for (const auto &ent: src) {
-            QString key = ProfileFilter_ent_key(ent, ignoreMetadata);
-            hashMap[key] = ent;
+            srcByKey[ProfileFilter_ent_key(ent, ignoreMetadata)].append(ent);
         }
+        // A src entry can be claimed once: handing the same one to every dst duplicate collapses N identical servers into one profile (#1775).
         for (const auto &ent: dst) {
-            QString key = ProfileFilter_ent_key(ent, ignoreMetadata);
-            if (hashMap.contains(key)) {
-                outDst += ent;
-                outSrc += hashMap[key];
-            }
+            auto it = srcByKey.find(ProfileFilter_ent_key(ent, ignoreMetadata));
+            if (it == srcByKey.end() || it->isEmpty()) continue;
+            outDst += ent;
+            outSrc += it->takeFirst();
         }
     }
 
@@ -144,5 +159,36 @@ namespace Configs
         for (const auto &ent: src) {
             if (!dst.contains(ent)) out += ent;
         }
+    }
+
+    void ProfileFilter::ChangedByIdentity(QList<std::shared_ptr<Profile>> &src,
+                                          QList<std::shared_ptr<Profile>> &dst,
+                                          QList<std::shared_ptr<Profile>> &changedSrc,
+                                          QList<std::shared_ptr<Profile>> &changedDst) {
+        QMap<QString, QList<std::shared_ptr<Profile>>> srcByKey;
+        for (const auto &ent: src) {
+            srcByKey[ProfileFilter_ent_identity_key(ent)].append(ent);
+        }
+
+        QSet<Profile *> matchedSrc;
+        QList<std::shared_ptr<Profile>> remainingDst;
+        for (const auto &ent: dst) {
+            auto &bucket = srcByKey[ProfileFilter_ent_identity_key(ent)];
+            if (bucket.isEmpty()) {
+                remainingDst += ent;
+                continue;
+            }
+            auto srcEnt = bucket.takeFirst();
+            changedSrc += srcEnt;
+            changedDst += ent;
+            matchedSrc.insert(srcEnt.get());
+        }
+
+        QList<std::shared_ptr<Profile>> remainingSrc;
+        for (const auto &ent: src) {
+            if (!matchedSrc.contains(ent.get())) remainingSrc += ent;
+        }
+        src = remainingSrc;
+        dst = remainingDst;
     }
 }

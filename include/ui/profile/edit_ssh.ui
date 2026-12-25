@@ -11,13 +11,16 @@
    </rect>
   </property>
   <property name="windowTitle">
-   <string>EditSSH</string>
+   <string notr="true">EditSSH</string>
   </property>
   <layout class="QFormLayout" name="formLayout">
    <item row="0" column="0">
     <widget class="QLabel" name="user_l">
      <property name="text">
       <string>User</string>
+     </property>
+     <property name="buddy">
+      <cstring>user</cstring>
      </property>
     </widget>
    </item>
@@ -29,6 +32,9 @@
      <property name="text">
       <string>Password</string>
      </property>
+     <property name="buddy">
+      <cstring>password</cstring>
+     </property>
     </widget>
    </item>
    <item row="1" column="1">
@@ -38,6 +44,9 @@
     <widget class="QLabel" name="private_key_l">
      <property name="text">
       <string>Private Key</string>
+     </property>
+     <property name="buddy">
+      <cstring>private_key</cstring>
      </property>
     </widget>
    </item>
@@ -49,6 +58,9 @@
      <property name="text">
       <string>Private Key Password</string>
      </property>
+     <property name="buddy">
+      <cstring>private_key_pass</cstring>
+     </property>
     </widget>
    </item>
    <item row="4" column="1">
@@ -58,6 +70,9 @@
     <widget class="QLabel" name="host_key_l">
      <property name="text">
       <string>Host Key</string>
+     </property>
+     <property name="buddy">
+      <cstring>host_key</cstring>
      </property>
     </widget>
    </item>
@@ -69,6 +84,9 @@
      <property name="text">
       <string>Host Key Algorithms</string>
      </property>
+     <property name="buddy">
+      <cstring>host_key_algs</cstring>
+     </property>
     </widget>
    </item>
    <item row="6" column="1">
@@ -78,6 +96,9 @@
     <widget class="QLabel" name="client_version_l">
      <property name="text">
       <string>Client Version</string>
+     </property>
+     <property name="buddy">
+      <cstring>client_version</cstring>
      </property>
     </widget>
    </item>
@@ -92,6 +113,9 @@
         <property name="text">
          <string>Private Key Path</string>
         </property>
+        <property name="buddy">
+         <cstring>private_key_path</cstring>
+        </property>
        </widget>
       </item>
       <item row="0" column="1">
@@ -100,7 +124,7 @@
       <item row="0" column="2">
        <widget class="QPushButton" name="choose_pk">
         <property name="text">
-         <string>Choose File</string>
+         <string>Choose file</string>
         </property>
        </widget>
       </item>
@@ -109,6 +133,17 @@
    </item>
   </layout>
  </widget>
+ <tabstops>
+  <tabstop>user</tabstop>
+  <tabstop>password</tabstop>
+  <tabstop>private_key</tabstop>
+  <tabstop>private_key_path</tabstop>
+  <tabstop>choose_pk</tabstop>
+  <tabstop>private_key_pass</tabstop>
+  <tabstop>host_key</tabstop>
+  <tabstop>host_key_algs</tabstop>
+  <tabstop>client_version</tabstop>
+ </tabstops>
  <resources/>
  <connections/>
 </ui>

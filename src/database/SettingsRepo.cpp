@@ -1,159 +1,27 @@
 #include "include/database/SettingsRepo.h"
-#include <QJsonDocument>
+#include "NkrVersion.h"
 #include <QJsonArray>
-#include <QMutexLocker>
-#include <QDebug>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QUuid>
 
+#include "include/configs/ExitThrough.h"
+#include "include/database/SettingsSchema.h"
 #include "include/global/Utils.hpp"
+#include "include/global/Validation.hpp"
+#include "include/sys/UrlScheme.hpp"
 
 namespace Configs {
     SettingsRepo::SettingsRepo(Database& database) : db(database) {
-        initMaps();
+        url_scheme_auto_register = UrlScheme_AutoRegisterByDefault();
         createTables();
         loadAllSettings();
-    }
-
-    void SettingsRepo::initMaps() {
-        boolMap = {
-            {"disable_tray",                  &disable_tray},
-            {"random_inbound_port",           &random_inbound_port},
-            {"auto_switch_enabled",           &auto_switch_enabled},
-            {"mux_padding",                   &mux_padding},
-            {"mux_default_on",                &mux_default_on},
-            {"net_use_proxy",                 &net_use_proxy},
-            {"remember_enable",               &remember_enable},
-            {"autorun_initialized",           &autorun_initialized},
-            {"skip_cert",                     &skip_cert},
-            {"fakedns",                       &fake_dns},
-            {"disable_traffic_stats",         &disable_traffic_stats},
-            {"vpn_ipv6",                      &vpn_ipv6},
-            {"vpn_strict_route",              &vpn_strict_route},
-            {"sub_clear",                     &sub_clear},
-            {"net_insecure",                  &net_insecure},
-            {"sub_send_hwid",                 &sub_send_hwid},
-            {"start_minimal",                 &start_minimal},
-            {"enable_ntp",                    &enable_ntp},
-            {"enable_dns_server",             &enable_dns_server},
-            {"dns_server_listen_lan",         &dns_server_listen_lan},
-            {"enable_redirect",               &enable_redirect},
-            {"system_dns_set",                &system_dns_set},
-            {"windows_set_admin",             &windows_set_admin},
-            {"disable_win_admin",             &disable_run_admin},
-            {"enable_stats",                  &enable_stats},
-            {"disable_privilege_req",         &disable_privilege_req},
-            {"enable_tun_routing",            &enable_tun_routing},
-            {"use_mozilla_certs",             &use_mozilla_certs},
-            {"allow_beta_update",             &allow_beta_update},
-            {"adblock_enable",                &adblock_enable},
-            {"show_system_dns",               &show_system_dns},
-            {"use_custom_icons",              &use_custom_icons},
-            {"xray_mux_default_on",           &xray_mux_default_on},
-            {"use_dns_object",                &use_dns_object},
-            {"skip_delete_confirmation",      &skip_delete_confirmation},
-            {"log_enable_include",            &log_enable_include},
-            {"log_enable_exclude",            &log_enable_exclude},
-            {"log_auto_scroll",               &log_auto_scroll},
-            {"enable_warp",                   &enable_warp},
-            {"enable_dns_routing",            &enable_dns_routing},
-            {"inbound_auth",                  &inbound_auth},
-            {"allow_stopping_active_profile", &allow_stopping_active_profile},
-            {"disable_mixed_inbound",         &disable_mixed_inbound},
-            {"system_proxy_enabled",          &remember_system_proxy},
-            {"tun_mode_enabled",              &remember_tun},
-            {"reset_proxy_on_disable_sp", &reset_proxy_on_disable_sp},
-        };
-
-        intMap = {
-            {"current_group",          &current_group},
-            {"inbound_socks_port",     &inbound_socks_port},
-            {"mux_concurrency",        &mux_concurrency},
-            {"test_concurrent",        &test_concurrent},
-            {"auto_speedtest_update",  &auto_speedtest_update},
-            {"auto_switch_speed_threshold", &auto_switch_speed_threshold},
-            {"remember_id",            &remember_id},
-            {"language",               &language},
-            {"font_size",              &font_size},
-            {"max_log_line",           &max_log_line},
-            {"stats_tab",              &stats_tab},
-            {"sub_auto_update",        &sub_auto_update},
-            {"vpn_mtu",                &vpn_mtu},
-            {"ntp_server_port",        &ntp_server_port},
-            {"dns_server_listen_port", &dns_server_listen_port},
-            {"redirect_listen_port",   &redirect_listen_port},
-            {"core_box_clash_api",     &core_box_clash_api},
-            {"speed_test_mode",        &speed_test_mode},
-            {"speed_test_timeout_ms",  &speed_test_timeout_ms},
-            {"url_test_timeout_ms",    &url_test_timeout_ms},
-            {"xray_mux_concurrency",   &xray_mux_concurrency},
-            {"current_route_id",       &current_route_id},
-            {"sniffing_mode",          &sniffing_mode},
-            {"ruleset_mirror",         &ruleset_mirror},
-            {"core_dns_in_port",       &core_dns_in_port},
-        };
-
-        stringMap = {
-            {"user_agent2",                &user_agent},
-            {"test_url",                   &test_latency_url},
-            {"inbound_address",            &inbound_address},
-            {"log_level",                  &log_level},
-            {"mux_protocol",               &mux_protocol},
-            {"theme",                      &theme},
-            {"custom_inbound",             &custom_inbound},
-            {"custom_route",               &custom_route_global},
-            {"font",                       &font},
-            {"hk_mw",                      &hotkey_mainwindow},
-            {"hk_group",                   &hotkey_group},
-            {"hk_route",                   &hotkey_route},
-            {"hk_spmenu",                  &hotkey_system_proxy_menu},
-            {"hk_toggle",                  &hotkey_toggle_system_proxy},
-            {"active_routing",             &active_routing},
-            {"mw_size",                    &mw_size},
-            {"vpn_impl",                   &vpn_implementation},
-            {"vpn_tun_ipv4_cidr",          &vpn_tun_ipv4_cidr},
-            {"vpn_tun_ipv6_cidr",          &vpn_tun_ipv6_cidr},
-            {"sub_custom_hwid_params",     &sub_custom_hwid_params},
-            {"splitter_state",             &splitter_state},
-            {"utlsFingerprint",            &utlsFingerprint},
-            {"core_box_clash_listen_addr", &core_box_clash_listen_addr},
-            {"core_box_clash_api_secret",  &core_box_clash_api_secret},
-            {"core_box_underlying_dns",    &core_box_underlying_dns},
-            {"ntp_server_address",         &ntp_server_address},
-            {"ntp_interval",               &ntp_interval},
-            {"dns_v4_resp",                &dns_v4_resp},
-            {"dns_v6_resp",                &dns_v6_resp},
-            {"redirect_listen_address",    &redirect_listen_address},
-            {"proxy_scheme",               &proxy_scheme},
-            {"main_window_geometry",       &mainWindowGeometry},
-            {"xray_log_level",             &xray_log_level},
-            {"remote_dns",                 &remote_dns},
-            {"remote_dns_strategy",        &remote_dns_strategy},
-            {"direct_dns",                 &direct_dns},
-            {"direct_dns_strategy",        &direct_dns_strategy},
-            {"dns_object",                 &dns_object},
-            {"dns_final_out",              &dns_final_out},
-            {"domain_strategy",            &resolve_domain_strategy},
-            {"outbound_domain_strategy",   &default_domain_strategy},
-            {"simple_dl_url",              &simple_dl_url},
-            {"warp_private_key",           &warp_private_key},
-            {"warp_public_key",            &warp_public_key},
-            {"warp_ep",                    &warp_ep},
-            {"inbound_user",               &inbound_user},
-            {"inbound_pass",               &inbound_pass},
-            {"url_scheme_mirror",          &url_scheme_mirror},
-        };
-
-        stringListMap = {
-            {"dns_server_rules",         &dns_server_rules},
-            {"extra_core_paths",         &extraCorePaths},
-            {"log_include_keyword",      &log_include_keyword},
-            {"log_include_regex",        &log_include_regex},
-            {"log_exclude_keyword",      &log_exclude_keyword},
-            {"log_exclude_regex",        &log_exclude_regex},
-            {"warp_ifc_addrs",           &warp_ifc_addrs},
-            {"dial_bind_ifc_history",    &dial_bind_interface_history},
-            {"dial_inet4_bind_history",  &dial_inet4_bind_address_history},
-            {"dial_inet6_bind_history",  &dial_inet6_bind_address_history},
-        };
+        // An empty secret disables authentication on the API service outright.
+        if (core_box_api_secret.isEmpty()) {
+            core_box_api_secret = QUuid::createUuid().toString(QUuid::WithoutBraces).remove('-');
+        }
+        // Rewrites rows missing or spelled otherwise ("1" for true, migrated values); no setting changed, so revision stays.
+        saveAllSettings();
     }
 
     void SettingsRepo::createTables() const {
@@ -169,128 +37,147 @@ namespace Configs {
         auto query = db.query("SELECT key, value FROM settings");
         if (!query) return;
 
+        bool legacyWarp = false;
+        bool legacyWarpApiFragment = false;
+        bool legacyWarpApiRecordFragment = false;
+        bool legacyFragmentDefaultOn = false;
+        bool legacyExclude = false;
+        bool legacyExcludeOn = false;
+        QStringList legacyExcludeKeywords;
         while (query->executeStep()) {
             const QString key = QString::fromStdString(query->getColumn(0).getText());
-            const QString str = QString::fromStdString(query->getColumn(1).getText());
+            std::string raw = query->getColumn(1).getText();
+            const QString str = QString::fromStdString(raw);
+            stored[key] = std::move(raw);
 
-            if (auto boolVal = boolMap.find(key); boolVal != boolMap.end()) {
-                *boolVal.value() = str == "true" || str == "1";
-            } else if (auto intVal = intMap.find(key); intVal != intMap.end()) {
-                bool ok;
-                *intVal.value() = str.toInt(&ok);
-                if (!ok) *intVal.value() = 0;
-            } else if (auto strListVal = stringListMap.find(key); strListVal != stringListMap.end()) {
-                QJsonDocument doc = QJsonDocument::fromJson(str.toUtf8());
-                if (doc.isArray()) {
-                    QStringList list;
-                    for (const auto& val : doc.array()) list << val.toString();
-                    *strListVal.value() = list;
-                }
-            } else if (auto strVal = stringMap.find(key); strVal != stringMap.end()) {
-                *strVal.value() = str;
-            } else if (key == "shortcuts") {
-                QJsonDocument doc = QJsonDocument::fromJson(str.toUtf8());
-                if (doc.isObject()) {
-                    auto obj = doc.object();
-                    for (const auto& key : obj.keys()) {
-                        qDebug() << key << obj[key];
-                        shortcuts[key] = QKeySequence(obj[key].toString());
-                    }
-                }
-            } else if (key == "xray_vless_preference") {
-                bool ok;
-                int v = str.toInt(&ok);
-                xray_vless_preference = static_cast<Xray::XrayVlessPreference>(ok ? v : 0);
+            // Pre-1.14 DNS rule strategies: only the v4-only case survives as a filter, the rest were no-ops.
+            if (key == "direct_dns_strategy") {
+                direct_dns_disable_ipv6 = str == "ipv4_only";
+                continue;
             }
+            if (key == "remote_dns_strategy") {
+                remote_dns_disable_ipv6 = str == "ipv4_only";
+                continue;
+            }
+            // Before exit_through, WARP was a switch of its own.
+            if (key == "enable_warp") {
+                legacyWarp = str == "true" || str == "1";
+                continue;
+            }
+            // Before sing-box 1.15 the registration fragment was two switches.
+            if (key == "warp_api_tls_fragment") {
+                legacyWarpApiFragment = str == "true" || str == "1";
+                continue;
+            }
+            if (key == "warp_api_tls_record_fragment") {
+                legacyWarpApiRecordFragment = str == "true" || str == "1";
+                continue;
+            }
+            // The preset was a switch that meant segment.
+            if (key == "fragment_default_on") {
+                legacyFragmentDefaultOn = str == "true" || str == "1";
+                continue;
+            }
+            // Log exclusion was a switch plus keywords and patterns; only the pattern list remains.
+            if (key == "log_enable_exclude") {
+                legacyExclude = true;
+                legacyExcludeOn = str == "true" || str == "1";
+                continue;
+            }
+            if (key == "log_exclude_keyword") {
+                for (const auto &item : QJsonDocument::fromJson(str.toUtf8()).array()) legacyExcludeKeywords << item.toString();
+                continue;
+            }
+            if (const auto *entry = SettingsSchema::Find(key)) SettingsSchema::Parse(*this, *entry, str);
         }
-
-        // Migrate defaults to match user preferences
-        if (direct_dns == "localhost" || direct_dns.isEmpty()) {
-            direct_dns = "77.88.8.8";
+        if (legacyExclude) {
+            QStringList patterns;
+            if (legacyExcludeOn) {
+                for (const auto &keyword : legacyExcludeKeywords) {
+                    if (!keyword.isEmpty()) patterns << QRegularExpression::escape(keyword);
+                }
+                for (const auto &pattern : log_exclude_regex) {
+                    if (!pattern.trimmed().isEmpty()) patterns << pattern;
+                }
+            }
+            log_exclude_regex = patterns;
         }
-        if (remote_dns_strategy.isEmpty()) {
-            remote_dns_strategy = "ipv4_only";
+        if (!stored.contains(QStringLiteral("exit_through")) && legacyWarp) exit_through = ExitValue(ExitThrough::Warp);
+        // Both switches on is what the core now refuses; segment wins, as in the profile migration.
+        if (!stored.contains(QStringLiteral("warp_api_tls_fragment_method"))) {
+            warp_api_tls_fragment_method = legacyWarpApiFragment ? QStringLiteral("segment")
+                                         : legacyWarpApiRecordFragment ? QStringLiteral("record") : QString();
         }
-        if (direct_dns_strategy.isEmpty()) {
-            direct_dns_strategy = "ipv4_only";
+        if (!stored.contains(QStringLiteral("fragment_default_method")) && legacyFragmentDefaultOn) fragment_default_method = QStringLiteral("segment");
+        if (!stored.contains(QStringLiteral("dns_final_out_auto_known")) && dns_final_out == QLatin1String("remote")) dns_final_out = QStringLiteral("auto");
+        // An exit this version lacks reads as the selected profile, and the row is rewritten.
+        exit_through = ExitValue(ExitOf(exit_through));
+        // Builds before 1.2.1 saved the translated interval label ("5 мин.", "۱۰ دقیقه"), which the core rejects.
+        if (!Validation::Duration(ntp_interval).isEmpty()) {
+            QString minutes;
+            for (const QChar c : ntp_interval) {
+                if (c.digitValue() >= 0) minutes += QChar(u'0' + c.digitValue());
+            }
+            ntp_interval = minutes.isEmpty() ? QStringLiteral("30m") : minutes + u'm';
         }
-        if (resolve_domain_strategy.isEmpty()) {
-            resolve_domain_strategy = "prefer_ipv4";
-        }
+        // Retired keys nothing writes back; the DNS ones would otherwise keep overriding the migrated flags on every load.
+        db.exec("DELETE FROM settings WHERE key IN ('direct_dns_strategy', 'remote_dns_strategy', 'log_auto_scroll', 'simple_mode', "
+                "'enable_tor', 'enable_warp', 'disable_traffic_stats', 'log_enable_include', 'log_include_keyword', "
+                "'log_include_regex', 'log_enable_exclude', 'log_exclude_keyword', 'warp_api_tls_fragment', 'warp_api_tls_record_fragment', 'fragment_default_on', "
+                "'profile_table_style')");
     }
 
-    void SettingsRepo::saveAllSettings() const {
-        if (noSave) return;
-
-        std::vector<std::pair<std::string, std::string>> keyValues;
-        keyValues.reserve(boolMap.size() + intMap.size() + stringMap.size() + stringListMap.size() + 2);
-
-        for (auto it = boolMap.begin(); it != boolMap.end(); ++it)
-            keyValues.emplace_back(it.key().toStdString(), *it.value() ? "true" : "false");
-
-        for (auto it = intMap.begin(); it != intMap.end(); ++it)
-            keyValues.emplace_back(it.key().toStdString(), QString::number(*it.value()).toStdString());
-
-        for (auto it = stringMap.begin(); it != stringMap.end(); ++it)
-            keyValues.emplace_back(it.key().toStdString(), it.value()->toStdString());
-
-        for (auto it = stringListMap.begin(); it != stringListMap.end(); ++it) {
-            QJsonArray arr;
-            for (const QString& s : *it.value()) arr.append(s);
-            keyValues.emplace_back(it.key().toStdString(),
-                QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)).toStdString());
-        }
-
-        {
-            QJsonObject obj;
-            for (auto it = shortcuts.begin(); it != shortcuts.end(); ++it)
-                obj[it.key()] = it.value().toString();
-            keyValues.emplace_back("shortcuts",
-                QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)).toStdString());
-        }
-
-        keyValues.emplace_back("xray_vless_preference",
-            QString::number(static_cast<int>(xray_vless_preference)).toStdString());
-
-        db.execBatchSettingsReplace(keyValues);
+    std::vector<std::pair<QString, std::string>> SettingsRepo::serializeAll() const {
+        std::vector<std::pair<QString, std::string>> keyValues;
+        keyValues.reserve(SettingsSchema::Keys().size());
+        for (const auto& key : SettingsSchema::Keys()) keyValues.emplace_back(key.name, SettingsSchema::Serialize(*this, key));
+        return keyValues;
     }
 
-    void SettingsRepo::UpdateStartedId(int id) {
-        started_id = id;
-        remember_id = id;
-        Save();
+    QStringList SettingsRepo::saveAllSettings() {
+        std::lock_guard lock(saveMutex);
+        QStringList changedKeys;
+        std::vector<std::pair<std::string, std::string>> writes;
+        for (auto& [key, value] : serializeAll()) {
+            const auto it = stored.constFind(key);
+            const bool changed = it == stored.cend() || *it != value;
+            if (!changed && !unsaved.contains(key)) continue;
+            if (changed) changedKeys << key;
+            writes.emplace_back(key.toStdString(), value);
+            stored[key] = std::move(value);
+        }
+        // Under noSave the snapshot still moves, so the next Save() does not report the same change again.
+        if (noSave || writes.empty()) return changedKeys;
+        if (db.execBatchSettingsReplace(writes)) {
+            unsaved.clear();
+        } else {
+            for (const auto& [key, value] : writes) unsaved.insert(QString::fromStdString(key));
+        }
+        return changedKeys;
     }
 
-    QString SubStrBefore(QString str, const QString &sub) {
-        if (!str.contains(sub)) return str;
-        return str.left(str.indexOf(sub));
+    static QStringView SubStrBefore(QStringView str, QStringView sub) {
+        const qsizetype pos = str.indexOf(sub);
+        return pos == -1 ? str : str.left(pos);
     }
 
     QString SettingsRepo::GetUserAgent(bool isDefault) const {
-        if (user_agent.isEmpty()) {
-            isDefault = true;
-        }
-        if (isDefault) {
-            QString version = SubStrBefore(NKR_VERSION, "-");
-            if (!version.contains(".")) version = "1.0.0";
-            return "Throne/" + version;
+        if (user_agent.isEmpty() || isDefault) {
+            const QStringView version = SubStrBefore(QStringLiteral(NKR_VERSION), u"-");
+            if (version.contains(u'.')) {
+                return QStringLiteral("Throne/") + version.toString();
+            }
+            return QStringLiteral("Throne/1.0.0");
         }
         return user_agent;
     }
 
-    // True if the inbound listens on all interfaces ("::", "0.0.0.0" or empty)
-    bool SettingsRepo::IsInboundWildcard() const {
-        return inbound_address == "::" || inbound_address == "0.0.0.0" || inbound_address.isEmpty();
-    }
-
-    // Address local clients use to reach our own inbound (loopback for wildcard binds)
-    QString SettingsRepo::InboundConnectHost() const {
-        return IsInboundWildcard() ? "127.0.0.1" : inbound_address;
-    }
-
-    bool SettingsRepo::Save() {
-        saveAllSettings();
-        return true;
+    bool SettingsRepo::Save(QStringList *changedKeys) {
+        QStringList changed = saveAllSettings();
+        const bool any = !changed.isEmpty();
+        if (any) ++revision;
+        if (changedKeys != nullptr) *changedKeys = std::move(changed);
+        return any;
     }
 
     QStringList SettingsRepo::GetExtraCorePaths() const {

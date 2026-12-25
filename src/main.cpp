@@ -1,125 +1,105 @@
 #include <csignal>
+#include <cstdio>
+#include <memory>
 
 #include <QApplication>
-#include <QCryptographicHash>
+#include <QDeadlineTimer>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QUrl>
 #include <QTranslator>
 #include <QMessageBox>
-#include <QStandardPaths>
 #include <QLocalSocket>
 #include <QLocalServer>
-#include <QTemporaryFile>
 #include <QThread>
+#include <QDateTime>
 #include <3rdparty/WinCommander.hpp>
 
 
 #include "include/global/Configs.hpp"
+#include "include/global/Logger.hpp"
+#include "include/global/Notice.hpp"
 
-#include "include/ui/mainwindow_interface.h"
+#include "include/engine/EngineHost.h"
+#include "include/engine/app/Bootstrap.h"
+#include "include/engine/app/ConfigDump.h"
+#include "include/engine/app/DataDirLock.h"
+#include "include/engine/app/ExitCodes.h"
+#include "include/engine/app/InstanceServer.h"
+#include "include/engine/headless/HeadlessMain.h"
+#include "include/sys/Process.hpp"
+#include "include/sys/ServiceManager.hpp"
+#include "include/ui/app/GuiStartup.h"
+#include "include/ui/mainwindow.h"
+#include "include/stats/traffic/TrafficStatsManager.hpp"
+#include "include/api/RPC.h"
 
 #ifdef Q_OS_WIN
+#include "include/sys/CoreElevation.hpp"
 #include "include/sys/windows/MiniDump.h"
 #include "include/sys/windows/eventHandler.h"
 #include "include/sys/windows/WinVersion.h"
 #include <qfontdatabase.h>
+#include <windows.h>
 #endif
 #ifdef Q_OS_LINUX
 #include <include/sys/linux/coreDump.h>
-#include <include/sys/linux/DesktopEntry.h>
 #include <qfontdatabase.h>
+#endif
+#ifdef Q_OS_UNIX
+#include <QSocketNotifier>
+#include <cerrno>
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
 #endif
 #ifdef Q_OS_MACOS
 #include <QFileOpenEvent>
-
-// On macOS the OS reuses the running app and delivers throne:// URLs as a
-// QFileOpenEvent to the application object (never via argv). This filter feeds
-// them into the common deeplink pipeline.
-class MacDeeplinkFilter : public QObject {
-public:
-    using QObject::QObject;
-
-protected:
-    bool eventFilter(QObject *obj, QEvent *event) override {
-        if (event->type() == QEvent::FileOpen) {
-            const QString url = static_cast<QFileOpenEvent *>(event)->url().toString();
-            if (url.startsWith("throne://")) {
-                Deeplink_Submit(url);
-                return true;
-            }
-        }
-        return QObject::eventFilter(obj, event);
-    }
-};
 #endif
 
 void signal_handler(int signum) {
-    GetMainWindow()->prepare_exit();
-    qApp->quit();
-}
-
-QTranslator* trans = nullptr;
-QTranslator* trans_qt = nullptr;
-
-void loadTranslate(const QString& locale) {
-    QT_TRANSLATE_NOOP("QPlatformTheme", "Cancel");
-    QT_TRANSLATE_NOOP("QPlatformTheme", "Apply");
-    QT_TRANSLATE_NOOP("QPlatformTheme", "Yes");
-    QT_TRANSLATE_NOOP("QPlatformTheme", "No");
-    QT_TRANSLATE_NOOP("QPlatformTheme", "OK");
-    if (trans != nullptr) {
-        trans->deleteLater();
-    }
-    if (trans_qt != nullptr) {
-        trans_qt->deleteLater();
-    }
-    //
-    trans = new QTranslator;
-    trans_qt = new QTranslator;
-    QLocale::setDefault(QLocale(locale));
-    //
-    if (trans->load(":/translations/" + locale + ".qm")) {
-        QCoreApplication::installTranslator(trans);
-    }
-}
-
-#define LOCAL_SERVER_PREFIX "throne-"
-
-namespace {
-    bool isDirectoryWritable(const QDir& dir) {
-        if (!dir.exists()) return false;
-
-        QTemporaryFile probe(dir.absoluteFilePath(".throne-write-test-XXXXXX.tmp"));
-        probe.setAutoRemove(true);
-        return probe.open();
-    }
-
-#ifdef Q_OS_WIN
-    QString normalizedPath(QString path) {
-        path = QDir::cleanPath(QDir(path).absolutePath());
-        path.replace('\\', '/');
-        return path.toCaseFolded();
-    }
-
-    bool isUnderPath(const QString& path, const QString& root) {
-        if (root.isEmpty()) return false;
-
-        const QString normalizedRoot = normalizedPath(root);
-        const QString normalizedChild = normalizedPath(path);
-        return normalizedChild == normalizedRoot || normalizedChild.startsWith(normalizedRoot + '/');
-    }
-
-    bool isProgramFilesPath(const QString& path) {
-        return isUnderPath(path, qEnvironmentVariable("ProgramFiles")) ||
-               isUnderPath(path, qEnvironmentVariable("ProgramFiles(x86)")) ||
-               isUnderPath(path, qEnvironmentVariable("ProgramW6432"));
-    }
-#endif
+    Q_UNUSED(signum)
+    // The running teardown quits on its own; re-entering it from one of its nested loops would deadlock on mu_exit.
+    if (Engine::Bootstrap::ExitInProgress()) return;
+    if (auto *h = Engine::host()) h->shutdown();
+    QCoreApplication::quit();
 }
 
 int main(int argc, char* argv[]) {
-    // Core dump
 #ifdef Q_OS_WIN
-    Windows_SetCrashHandler();
+    // The elevated grant helper: no logging, settings or UI.
+    if (Sys::CoreElevation::IsHelperInvocation(argc, argv)) return Sys::CoreElevation::RunHelper(argc, argv);
+#endif
+    Logging::InstallQtMessageHandler();
+
+    // Ahead of the crash handler: its MessageBoxW would hang a displayless run.
+    auto launch = Engine::Bootstrap::PreScan(argc, argv);
+#ifdef Q_OS_WIN
+    if (launch.service) {
+        if (!Sys::ServiceManager::StartServiceDispatcher()) {
+            Engine::Bootstrap::AttachParentConsole();
+            if (_fileno(stderr) >= 0) {
+                std::fputs("--service: Throne was not started by the Windows Service Control Manager; install the service with "
+                           "install-service.bat, or run without --service\n", stderr);
+                std::fflush(stderr);
+            }
+            return Engine::ExitCode::Usage;
+        }
+        // Session 0 shows no window: --service alone runs headless too.
+        if (launch.mode == Engine::Bootstrap::Mode::Gui) launch.mode = Engine::Bootstrap::Mode::Headless;
+    }
+#endif
+    if (launch.mode == Engine::Bootstrap::Mode::DumpConfigs) return Engine::RunConfigDump(argc, argv);
+    if (launch.mode == Engine::Bootstrap::Mode::Headless || launch.mode == Engine::Bootstrap::Mode::HeadlessClient) {
+        const int code = Engine::RunHeadless(argc, argv, launch);
+        // Last: once the SCM sees SERVICE_STOPPED it may kill this process and start the recovery instance.
+        Sys::ServiceManager::NotifyStopped(code);
+        return code;
+    }
+
+#ifdef Q_OS_WIN
+    Windows_SetCrashHandler(Windows_WindowStationVisible());
 #endif
 #ifdef Q_OS_LINUX
     enable_core_dumps();
@@ -129,230 +109,118 @@ int main(int argc, char* argv[]) {
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication a(argc, argv);
 
-    // Stable application id, matching the installed Throne.desktop. This sets the
-    // Wayland app_id / X11 WM_CLASS, which is the identity the XDG desktop portal
-    // keys on. Global shortcuts (and other portals) persist per app id, so without
-    // a stable one the GlobalShortcuts portal would re-prompt on every startup.
-    QGuiApplication::setDesktopFileName(QStringLiteral("Throne"));
-#ifdef Q_OS_LINUX
-    // Portable/zip installs ship no system desktop entry; ensure a per-user
-    // ~/.local/share/applications/Throne.desktop exists so the portal can resolve
-    // the app id above to a desktop entry (no-op if the .deb already installed one).
-    DesktopEntry_Ensure();
-#endif
+    SetNoticeSink([](const Notice &n) { ShowPassiveWarning(n.title, n.text); });
+    Engine::Bootstrap::SetSoftwareNames();
 
-#ifdef Q_OS_MACOS
-    // Install before the event loop so launch-by-deeplink FileOpen events are caught.
-    a.installEventFilter(new MacDeeplinkFilter(&a));
-#endif
+    GuiStartup::InstallMacOpenEventFilter(a);
+    GuiStartup::LoadEmojiFont();
 
-#if !defined(Q_OS_MACOS) && (QT_VERSION >= QT_VERSION_CHECK(6,9,0))
-    // Load the emoji fonts
-#ifdef Q_OS_WIN
-    int fontId = QFontDatabase::addApplicationFont(WinVersion::IsBuildNumGreaterOrEqual(BuildNumber::Windows_11_22H2) ? ":/font/notoEmoji" : ":/font/Twemoji");
-#else
-    int fontId = QFontDatabase::addApplicationFont(":/font/notoEmoji");
-#endif
-    if (fontId >= 0)
-    {
-        QStringList fontFamilies = QFontDatabase::applicationFontFamilies(fontId);
-        QFontDatabase::setApplicationEmojiFontFamilies(fontFamilies);
-    } else
-    {
-        qDebug() << "could not load emoji font!";
-    }
-#endif
+    QStringList arguments = QApplication::arguments();
+    const Engine::Bootstrap::RelaunchParent relaunchParent(arguments);
+    // Must run before the working directory moves below: argument paths may be relative to it.
+    const QString launchDeeplink = Deeplink_ExtractFromArgs(arguments);
+    const QStringList launchFiles = LaunchFiles_ExtractFromArgs(arguments, QDir::current());
 
-    // Clean
     QDir::setCurrent(QApplication::applicationDirPath());
     if (QFile::exists("updater.old")) {
         QFile::remove("updater.old");
     }
 
-    QStringList arguments = QApplication::arguments();
-    // A throne:// URL may be passed as a launch argument (Windows/Linux). Delivered
-    // after the window is up, or forwarded to the primary instance via the socket below.
-    const QString launchDeeplink = Deeplink_ExtractFromArgs(arguments);
+    const auto dataDir = Engine::Bootstrap::ResolveDataDir(arguments, QDir(QCoreApplication::applicationDirPath()));
+    const QDir &wd = dataDir.wd;
+    Configs::SetBasePath(wd.absolutePath());
 
-    // dirs & clean
-    auto wd = QDir(QApplication::applicationDirPath());
-    bool useAppdata = false;
-    QString appdataDir;
-    if (arguments.contains("-appdata")) {
-        useAppdata = true;
-        int appdataIndex = arguments.indexOf("-appdata");
-        if (arguments.size() > appdataIndex + 1 && !arguments.at(appdataIndex + 1).startsWith("-")) {
-            appdataDir = arguments.at(appdataIndex + 1);
+    const auto serverName = Engine::Bootstrap::InstanceServerName(wd);
+    qDebug() << "server name: " << serverName;
+    QStringList launchPayload;
+    if (!launchDeeplink.isEmpty()) launchPayload << launchDeeplink;
+    for (const auto &file : launchFiles) launchPayload << QUrl::fromLocalFile(file).toString();
+
+    // Before the temp wipe and initDB: the owner of the lock owns the data dir.
+    Engine::DataDirLock dataDirLock;
+    const auto claim = Engine::Bootstrap::ClaimDataDir(dataDirLock, dataDir, serverName, "gui", launchPayload, relaunchParent);
+    if (claim.outcome == Engine::Bootstrap::ClaimOutcome::HandedOff) return 0;
+    if (claim.outcome == Engine::Bootstrap::ClaimOutcome::HeldByHeadless) {
+        const auto pid = claim.ownerPid;
+        const QString text = pid > 0 ? QObject::tr("Throne is running in the background (PID %1). Stop the service or use thronectl.").arg(pid)
+                                     : QObject::tr("Throne is running in the background. Stop the service or use thronectl.");
+        std::fputs(qPrintable(QString("%1 Data directory: %2\n").arg(text, QDir::toNativeSeparators(wd.absolutePath()))), stderr);
+        if (!arguments.contains("-tray")) QMessageBox::information(nullptr, "Throne", text);
+        return 0;
+    }
+    if (claim.outcome == Engine::Bootstrap::ClaimOutcome::HeldByOther) {
+        const auto pid = claim.ownerPid;
+        // An autostart must not leave a box behind.
+        if (!arguments.contains("-tray")) {
+            const QString who = pid > 0 ? QObject::tr("Another Throne instance (PID %1)").arg(pid) : QObject::tr("Another Throne instance");
+            QMessageBox::warning(nullptr, "Throne", QObject::tr("%1 is using this data directory:\n%2").arg(who, QDir::toNativeSeparators(wd.absolutePath())));
         }
+        return 0;
     }
-#ifdef NKR_CPP_USE_APPDATA
-    useAppdata = true; // Example: Package & MacOS
-#endif
-#ifdef Q_OS_WIN
-    if (!useAppdata && (isProgramFilesPath(wd.absolutePath()) || !isDirectoryWritable(wd))) {
-        useAppdata = true;
+
+    // Listening before initDB lets a second launch hand off while migrations run; its payload waits in the pending buffers.
+    Engine::InstanceServer server(serverName, QLocalServer::WorldAccessOption);
+    if (!server.listen()) {
+        // Logging::Init has not run yet, so the file log never sees this.
+        const QString error = QString("Failed to start the instance server %1: %2").arg(serverName, server.errorString());
+        std::fputs(qPrintable(error + '\n'), stderr);
+        Engine::Bootstrap::WarnDroppedPayload(launchPayload);
+        QMessageBox::critical(nullptr, "Throne", error);
+        return 1;
     }
+    // Not before this point: until the data dir is ours there is nothing to tear down, and the default action ends the waits above.
+#ifdef Q_OS_UNIX
+    Engine::Bootstrap::InstallTerminationHandlers(signal_handler);
 #endif
-    if(useAppdata) {
-        QApplication::setApplicationName("Throne");
-        if (!appdataDir.isEmpty()) {
-            wd.setPath(appdataDir);
-        } else {
-            wd.setPath(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation));
-        }
-    }
-    if (!wd.exists()) wd.mkpath(wd.absolutePath());
-    if (!wd.exists("config")) wd.mkdir("config");
-    QDir::setCurrent(wd.absoluteFilePath("config"));
-    QDir("temp").removeRecursively();
+    server.setHandlers(GuiStartup::HandleLaunchLine, [](QLocalSocket *) { MW_dialog_message(MwMessage::Raise, {}); });
+    server.installQuitCleanup();
 
-    // Load database
-    Configs::initDB(QString(QDir::currentPath() + QDir::separator() + "throne.db").toStdString());
-
-    // Store Flags
-    Configs::dataManager->settingsRepo->argv = arguments;
-    if (Configs::dataManager->settingsRepo->argv.contains("-many")) Configs::dataManager->settingsRepo->flag_many = true;
-    if (Configs::dataManager->settingsRepo->argv.contains("-tray")) Configs::dataManager->settingsRepo->flag_tray = true;
-    if (Configs::dataManager->settingsRepo->argv.contains("-debug")) Configs::dataManager->settingsRepo->flag_debug = true;
-    if (Configs::dataManager->settingsRepo->argv.contains("-flag_restart_tun_on")) Configs::dataManager->settingsRepo->flag_restart_tun_on = true;
-    if (Configs::dataManager->settingsRepo->argv.contains("-flag_restart_dns_set")) Configs::dataManager->settingsRepo->flag_dns_set = true;
-    Configs::dataManager->settingsRepo->flag_use_appdata = useAppdata;
-    if(useAppdata && !appdataDir.isEmpty()) Configs::dataManager->settingsRepo->appdataDir = appdataDir;
-#ifdef NKR_CPP_DEBUG
-    Configs::dataManager->settingsRepo->flag_debug = true;
-#endif
-
-#ifdef Q_OS_LINUX
-    QApplication::addLibraryPath(QApplication::applicationDirPath() + "/usr/plugins");
-#endif
-
-    // dispatchers
-    DS_cores = new QThread;
-    DS_cores->start();
+    Engine::Bootstrap::OpenDataDir(dataDir, arguments);
+    Engine::Bootstrap::PrepareRuntime();
 
     LogThread = new QThread;
     LogThread->start();
 
-// icons
-    QIcon::setFallbackSearchPaths(QStringList{
-        ":/icon",
-    });
-
-    // icon for no theme
-    if (QIcon::themeName().isEmpty()) {
-        QIcon::setThemeName("breeze");
-    }
+    GuiStartup::SetupIconTheme();
 
 #ifdef Q_OS_WIN
-    const bool requestAdminOnStartup = Configs::ShouldRequestAdminOnStartup();
-    if (!requestAdminOnStartup && Configs::dataManager->settingsRepo->windows_set_admin) {
-        Configs::dataManager->settingsRepo->windows_set_admin = false;
-        Configs::dataManager->settingsRepo->Save();
-    }
-    if (requestAdminOnStartup && Configs::dataManager->settingsRepo->windows_set_admin && !Configs::IsAdmin())
-    {
-        Configs::dataManager->settingsRepo->windows_set_admin = false; // so that if permission denied, we will run as user on the next run
-        Configs::dataManager->settingsRepo->Save();
-        WinCommander::runProcessElevated(QApplication::applicationFilePath(), {}, "", 1, false);
-        QApplication::quit();
-        return 0;
-    }
+    if (GuiStartup::RelaunchElevatedIfNeeded(server, arguments, launchDeeplink, launchFiles)) return 0;
 #endif
 
-    // dataManager->settingsRepo & Flags
     if (Configs::dataManager->settingsRepo->start_minimal) Configs::dataManager->settingsRepo->flag_tray = true;
+    // Without a tray icon a hidden window has no way back, so autostart's -tray is dropped too.
+    if (Configs::dataManager->settingsRepo->disable_tray) Configs::dataManager->settingsRepo->flag_tray = false;
 
-    // Translate
-    QString locale;
-    switch (Configs::dataManager->settingsRepo->language) {
-        case 1: // English
-            break;
-        case 2:
-            locale = "zh_CN";
-            break;
-        case 3:
-            locale = "fa_IR"; // farsi(iran)
-            break;
-        case 4:
-            locale = "ru_RU"; // Russian
-            break;
-        default:
-            locale = QLocale().name();
-    }
-    QGuiApplication::tr("QT_LAYOUT_DIRECTION");
-    loadTranslate(locale);
+    GuiStartup::LoadTranslator();
 
-    // Check if another instance is running
-    QByteArray hashBytes = QCryptographicHash::hash(wd.absolutePath().toUtf8(), QCryptographicHash::Md5).toBase64(QByteArray::OmitTrailingEquals);
-    hashBytes.replace('+', '0').replace('/', '1');
-    auto serverName = LOCAL_SERVER_PREFIX + QString::fromUtf8(hashBytes);
-    qDebug() << "server name: " << serverName;
-    QLocalSocket socket;
-    socket.connectToServer(serverName);
-    if (socket.waitForConnected(250))
-    {
-        qDebug() << "Another instance is running, let's wake it up and quit";
-        // Hand off a deeplink (if any) so the primary instance handles it.
-        if (!launchDeeplink.isEmpty()) {
-            socket.write(launchDeeplink.toUtf8());
-            socket.flush();
-            socket.waitForBytesWritten(250);
-        }
-        socket.disconnectFromServer();
-        return 0;
+    // Must follow the single-instance check: opening the log earlier truncates the running instance's file and fakes a crash marker.
+    Engine::Bootstrap::StartLogging(dataDir);
+    GuiStartup::InstallSessionEndHooks(a, signal_handler);
+
+    API::defaultClient = new API::Client();
+
+    Configs_sys::SetIsolatedChildren(true);
+    Engine::EngineHost::create();
+    auto *window = UI_InitMainWindow();
+    Engine::host()->init(window, window);
+    GuiStartup::WarnAboutHeadless();
+
+    Configs::dataManager->RunDeferredMaintenance();
+
+    if (Logging::PreviousSessionCrashed()) {
+        MW_show_log(QObject::tr("[Warn] Throne did not shut down cleanly last time. "
+                                "Diagnostics were saved to: %1").arg(Logging::LogDir()));
     }
 
-    // QLocalServer
-    QLocalServer server(qApp);
-    server.setSocketOptions(QLocalServer::WorldAccessOption);
-    if (!server.listen(serverName)) {
-        qWarning() << "Failed to start QLocalServer! Error:" << server.errorString();
-        return 1;
-    }
-    QObject::connect(&server, &QLocalServer::newConnection, qApp, [&] {
-        auto s = server.nextPendingConnection();
-        qDebug() << "Another instance tried to wake us up on " << serverName << s;
-        // The waking instance may forward a throne:// deeplink as payload.
-        auto readPayload = [s] {
-            if (s->bytesAvailable() <= 0) return;
-            Deeplink_Submit(QString::fromUtf8(s->readAll()).trimmed());
-        };
-        QObject::connect(s, &QLocalSocket::readyRead, s, readPayload);
-        QObject::connect(s, &QLocalSocket::disconnected, s, &QLocalSocket::deleteLater);
-        readPayload(); // in case the payload already arrived
-        // raise main window
-        MW_dialog_message(MwMessage::Raise, {});
-    });
-    QObject::connect(qApp, &QApplication::aboutToQuit, [&]
-    {
-        server.close();
-        QLocalServer::removeServer(serverName);
-    });
-
-#ifdef Q_OS_LINUX
-    signal(SIGTERM, signal_handler);
-    signal(SIGINT, signal_handler);
-#endif
-
-#ifdef Q_OS_WIN
-    auto eventFilter = new PowerOffTaskkillFilter(signal_handler);
-    a.installNativeEventFilter(eventFilter);
-#endif
-
-#ifdef Q_OS_MACOS
-    QObject::connect(qApp, &QGuiApplication::commitDataRequest, [&](QSessionManager &manager)
-    {
-        Q_UNUSED(manager);
-        signal_handler(0);
-    });
-#endif
-
-    UI_InitMainWindow();
-
-    // Deliver a deeplink passed on the command line (cold start), and replay any that
-    // arrived during startup (e.g. a macOS FileOpen event before the window existed).
+    // The Flush calls replay whatever arrived before the window existed (e.g. a macOS FileOpen event).
     if (!launchDeeplink.isEmpty()) Deeplink_Submit(launchDeeplink);
     Deeplink_FlushPending();
+    LaunchFiles_Submit(launchFiles);
+    LaunchFiles_FlushPending();
 
+#ifdef Q_OS_UNIX
+    // Only right before exec(): a nested loop ahead of it would consume the signal while quit() is still a no-op.
+    Engine::Bootstrap::ArmTerminationHandlers([] { signal_handler(0); });
+#endif
     return QApplication::exec();
 }

@@ -1,6 +1,8 @@
 #include "include/ui/profile/edit_custom.h"
 
-#include "3rdparty/qv2ray/v2/ui/widgets/editors/w_JsonEditor.hpp"
+#include "include/ui/utils/ValidationForm.h"
+#include "include/ui/widget/json/JsonEditorDialog.h"
+#include "include/ui/widget/json/SchemaStore.h"
 
 #include <QMessageBox>
 #include <QClipboard>
@@ -55,10 +57,8 @@ void EditCustom::onStart(std::shared_ptr<Configs::Profile> _ent) {
             "}");
     }
 
-    // load core ui
     ui->config_simple->setPlainText(outbound->config);
 
-    // custom internal
     if (preset_core == Configs::Custom::CustomOutbound) {
         ui->core_l->setText(tr("Outbound JSON, please read the documentation."));
     } else if (preset_core == Configs::Custom::CustomXrayOutbound) {
@@ -86,10 +86,25 @@ bool EditCustom::onEnd() {
     return true;
 }
 
+void EditCustom::bindValidation(Validation::Form &form) {
+    this->form = &form;
+    // Untrimmed, so the reported line numbers match the editor.
+    form.bind(ui->config_simple, [this](const QString &text) { return Configs::Checks::CustomConfig(preset_core, text); }, this)
+        .raw()
+        .label(tr("Config"));
+}
+
 void EditCustom::on_as_json_clicked() {
-    auto editor = new JsonEditor(QString2QJsonObject(ui->config_simple->toPlainText()), this);
+    auto editor = new JsonEdit::JsonEditorDialog(QString2QJsonObject(ui->config_simple->toPlainText()), this);
+    if (preset_core == Configs::Custom::CustomOutbound) {
+        editor->SetValidator(JsonEdit::SingBoxValidator({JsonEdit::SingBox::Outbound, JsonEdit::SingBox::Endpoint}));
+    } else if (preset_core == Configs::Custom::CustomFullConfig) {
+        editor->SetValidator(JsonEdit::SingBoxValidator(JsonEdit::SingBox::Config));
+    }
     auto result = editor->OpenEditor();
     if (!result.isEmpty()) {
         ui->config_simple->setPlainText(QJsonObject2QString(result, false));
+        if (form) form->revalidate(ui->config_simple);
     }
+    editor->deleteLater();
 }
