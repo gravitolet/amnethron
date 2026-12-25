@@ -19,6 +19,7 @@ namespace Configs
     }
 
     void Profile::ClearTestResults() {
+        is_broken = false;
         test_country.clear();
         ip_out.clear();
         service_checks.clear();
@@ -30,6 +31,7 @@ namespace Configs
 
     void Profile::SetLatency(int ms) {
         latency = ms;
+        if (IsWorking()) is_broken = false;
         // 0 means "never measured", so a reset must clear the stamp rather than record now.
         latency_at = ms == 0 ? 0 : QDateTime::currentSecsSinceEpoch();
     }

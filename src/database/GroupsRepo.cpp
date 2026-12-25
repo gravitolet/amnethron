@@ -51,8 +51,12 @@ namespace Configs {
             )
         )");
         // Migrate existing databases created before type_sort_by was added.
-        if (!groupsColumnExists("type_sort_by"))
+        if (!groupsColumnExists("type_sort_by")) {
+            // 0.1.18 had a combined test column. Its sort mode 0 meant download x upload.
+            if (groupsColumnExists("auto_switch_profiles_json"))
+                db.exec("UPDATE groups SET test_sort_by = ? WHERE test_sort_by = 0", static_cast<int>(testBy::speedProduct));
             db.exec("ALTER TABLE groups ADD COLUMN type_sort_by INTEGER NOT NULL DEFAULT 0");
+        }
         if (!groupsColumnExists("sub_options_json"))
             db.exec("ALTER TABLE groups ADD COLUMN sub_options_json TEXT NOT NULL DEFAULT '{}'");
         if (!groupsColumnExists("sub_metadata_json"))
@@ -72,6 +76,10 @@ namespace Configs {
             // The old combined column always showed latency, plus the exit IP and speed test_items_to_show kept.
             if (groupsColumnExists("test_items_to_show"))
                 db.exec("UPDATE groups SET visible_columns = CASE test_items_to_show WHEN 0 THEN 127 WHEN 2 THEN 95 WHEN 3 THEN 111 ELSE 79 END");
+        }
+        if (!groupsColumnExists("auto_switch_profiles_json")) {
+            db.exec("ALTER TABLE groups ADD COLUMN auto_switch_profiles_json TEXT");
+            db.exec("UPDATE groups SET auto_switch_profiles_json = profiles_json WHERE auto_switch_profiles_json IS NULL");
         }
         if (!groupsColumnExists("pinned_json"))
             db.exec("ALTER TABLE groups ADD COLUMN pinned_json TEXT NOT NULL DEFAULT '[]'");
@@ -149,6 +157,7 @@ namespace Configs {
         json["profiles"] = QListInt2QJsonArray(group->profiles);
         json["custom_order"] = QListInt2QJsonArray(group->custom_order);
         json["pinned"] = QListInt2QJsonArray(group->pinned);
+        json["auto_switch_profiles"] = QListInt2QJsonArray(group->AutoSwitchProfiles());
         json["scroll_last_profile"] = group->scroll_last_profile;
         json["test_sort_by"] = static_cast<int>(group->test_sort_by);
         json["traffic_sort_by"] = static_cast<int>(group->traffic_sort_by);
@@ -188,6 +197,9 @@ namespace Configs {
         group->profiles = QJsonArray2QListInt(json["profiles"].toArray());
         group->custom_order = QJsonArray2QListInt(json["custom_order"].toArray());
         group->pinned = QJsonArray2QListInt(json["pinned"].toArray());
+        const auto selected = json["auto_switch_profiles"].isArray()
+            ? QJsonArray2QListInt(json["auto_switch_profiles"].toArray()) : group->profiles;
+        group->auto_switch_profiles = QSet<int>(selected.cbegin(), selected.cend());
         group->scroll_last_profile = json["scroll_last_profile"].toInt(-1);
         group->test_sort_by = static_cast<testBy>(json["test_sort_by"].toInt(0));
         group->traffic_sort_by = static_cast<trafficBy>(json["traffic_sort_by"].toInt(0));
@@ -221,8 +233,8 @@ namespace Configs {
              front_proxy_id, landing_proxy_id,
              column_width_json, profiles_json, scroll_last_profile, test_sort_by, traffic_sort_by,
              type_sort_by, sub_options_json, sub_metadata_json, sort_method, sort_descending,
-             route_id, import_sub_route, pinned_json, show_services, visible_columns, custom_order_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             route_id, import_sub_route, pinned_json, show_services, visible_columns, custom_order_json, auto_switch_profiles_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 archive = excluded.archive, skip_auto_update = excluded.skip_auto_update,
                 auto_clear_unavailable = excluded.auto_clear_unavailable, name = excluded.name,
@@ -237,6 +249,7 @@ namespace Configs {
                 route_id = excluded.route_id, import_sub_route = excluded.import_sub_route,
                 pinned_json = excluded.pinned_json, show_services = excluded.show_services,
                 visible_columns = excluded.visible_columns, custom_order_json = excluded.custom_order_json,
+                auto_switch_profiles_json = excluded.auto_switch_profiles_json,
                 updated_at = strftime('%s', 'now')
         )",
             id,
@@ -264,7 +277,8 @@ namespace Configs {
             pinnedJson.toStdString(),
             group->show_services ? 1 : 0,
             group->visible_columns,
-            customOrderJson.toStdString()
+            customOrderJson.toStdString(),
+            QJsonDocument(QListInt2QJsonArray(group->AutoSwitchProfiles())).toJson(QJsonDocument::Compact).toStdString()
         );
     }
 
@@ -274,7 +288,7 @@ namespace Configs {
                    front_proxy_id, landing_proxy_id,
                    column_width_json, profiles_json, scroll_last_profile, test_sort_by, traffic_sort_by,
                    type_sort_by, sub_options_json, sub_metadata_json, sort_method, sort_descending,
-                   route_id, import_sub_route, pinned_json, show_services, visible_columns, custom_order_json
+                   route_id, import_sub_route, pinned_json, show_services, visible_columns, custom_order_json, auto_switch_profiles_json
             FROM groups WHERE id = ?
         )", id);
         if (!query || !query->executeStep()) {
@@ -336,6 +350,8 @@ namespace Configs {
             json["custom_order"] = customOrderDoc.array();
         }
 
+        const auto selection = QJsonDocument::fromJson(QByteArray(query->getColumn(26).getText()));
+        if (selection.isArray()) json["auto_switch_profiles"] = selection.array();
         auto group = groupFromJson(json);
         // Refreshes could map several identical servers onto one id, leaving it in the persisted list once per server (#1775).
         QSet<int> seen;

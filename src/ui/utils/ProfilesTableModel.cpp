@@ -54,9 +54,23 @@ int ProfilesTableModel::columnCount(const QModelIndex &parent) const {
 Qt::ItemFlags ProfilesTableModel::flags(const QModelIndex &index) const {
     Qt::ItemFlags defaultFlags = QAbstractTableModel::flags(index);
     if (index.isValid()) {
+        if (index.column() == ColName) defaultFlags |= Qt::ItemIsUserCheckable;
         return Qt::ItemIsDragEnabled | defaultFlags;
     }
     return Qt::ItemIsDropEnabled | defaultFlags;
+}
+
+bool ProfilesTableModel::setData(const QModelIndex &index, const QVariant &value, int role) {
+    if (role != Qt::CheckStateRole || !index.isValid() || index.column() != ColName) return false;
+    const auto id = profileIdAt(index.row());
+    const auto group = Configs::dataManager->groupsRepo->CurrentGroup();
+    if (id < 0 || !group || !group->HasProfile(id)) return false;
+    if (value.toInt() == Qt::Checked) group->auto_switch_profiles.insert(id);
+    else group->auto_switch_profiles.remove(id);
+    Configs::dataManager->groupsRepo->Save(group);
+    emit dataChanged(index, index, {Qt::CheckStateRole});
+    emit autoSwitchSelectionChanged();
+    return true;
 }
 
 Qt::DropActions ProfilesTableModel::supportedDropActions() const {
@@ -126,6 +140,12 @@ QVariant ProfilesTableModel::data(const QModelIndex &index, int role) const {
     if (it == m_cache.constEnd()) return {};
     const std::shared_ptr<Configs::Profile> &profile = it.value();
     if (!profile) return {};
+    if (index.column() == ColName && role == Qt::CheckStateRole) {
+        const auto group = Configs::dataManager->groupsRepo->GetGroup(profile->gid);
+        return group && group->auto_switch_profiles.contains(profileId) ? Qt::Checked : Qt::Unchecked;
+    }
+    if (index.column() == ColName && role == Qt::ToolTipRole)
+        return tr("Include in automatic server selection and periodic speed tests");
     if (role == ServiceItemsRole) {
         if (index.column() != ColExitIP || !showsServices(*profile)) return {};
         return QVariant::fromValue(ServiceCheckHtml::items(*profile));
@@ -152,7 +172,7 @@ QVariant ProfilesTableModel::data(const QModelIndex &index, int role) const {
             return address.value();
         }
         case ColName: return profile->outbound ? profile->outbound->name : QString();
-        case ColLatency: return profile->DisplayLatency();
+        case ColLatency: return profile->is_broken ? tr("Unavailable") : profile->DisplayLatency();
         case ColExitIP: return profile->DisplayExitIP();
         case ColSpeed: return profile->DisplaySpeed();
         case ColTraffic: return profile->DisplayTraffic();
@@ -379,6 +399,7 @@ int ProfilesTableModel::columnOfSort(const Configs::Group &group) {
         switch (group.test_sort_by) {
         case Configs::testBy::latency: return ColLatency;
         case Configs::testBy::ipOut: return ColExitIP;
+        case Configs::testBy::speedProduct:
         case Configs::testBy::dlSpeed:
         case Configs::testBy::ulSpeed: return ColSpeed;
         default: return -1;

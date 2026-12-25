@@ -1466,6 +1466,10 @@ namespace Subscription {
 
             const auto previousOrder = group->profiles;
             group->profiles = plan.order;
+            const QSet<int> oldMembers(previousOrder.cbegin(), previousOrder.cend());
+            for (int id : plan.order) {
+                if (!oldMembers.contains(id)) group->auto_switch_profiles.insert(id);
+            }
             for (const auto &[position, id] : sticky) {
                 group->profiles.insert(std::min<qsizetype>(position, group->profiles.size()), id);
             }

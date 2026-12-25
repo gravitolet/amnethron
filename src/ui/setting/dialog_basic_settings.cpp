@@ -406,6 +406,10 @@ DialogBasicSettings::DialogBasicSettings(QWidget *parent)
     S_LOAD_BOOL(sub_send_hwid)
     S_LOAD_STRING(sub_custom_hwid_params)
     S_LOAD_INT_ENABLE(sub_auto_update, sub_auto_update_enable)
+    ui->auto_switch_enabled->setChecked(snapshot_.auto_switch_enabled);
+    ui->auto_switch_speed_threshold->setValue(snapshot_.auto_switch_speed_threshold);
+    ui->auto_speedtest_enable->setChecked(snapshot_.auto_speedtest_update >= 5);
+    ui->auto_speedtest_update->setValue(qAbs(snapshot_.auto_speedtest_update));
     S_LOAD_BOOL(sub_respect_server_interval)
     auto details = GetDeviceDetails();
 	ui->sub_send_hwid->setToolTip(
@@ -675,6 +679,9 @@ void DialogBasicSettings::accept() {
     S_SAVE_BOOL(sub_send_hwid)
     proposed.sub_custom_hwid_params = ui->sub_custom_hwid_params->text().trimmed();
     S_SAVE_INT_ENABLE(sub_auto_update, sub_auto_update_enable)
+    proposed.auto_switch_enabled = ui->auto_switch_enabled->isChecked();
+    proposed.auto_switch_speed_threshold = ui->auto_switch_speed_threshold->value();
+    proposed.auto_speedtest_update = ui->auto_speedtest_update->value() * (ui->auto_speedtest_enable->isChecked() ? 1 : -1);
     S_SAVE_BOOL(sub_respect_server_interval)
 
     proposed.core_dns_in_port = ui->dns_in_port->text().trimmed().toInt();
@@ -804,7 +811,7 @@ void DialogBasicSettings::on_backup_create_clicked() {
     QString filePath = NativeFileDialog::getSaveFileName(
         this,
         tr("Create backup"),
-        QDir::homePath() + "/Throne-backup.thrbackup",
+        QDir::homePath() + "/AmneThron-backup.thrbackup",
         tr("Throne Backup (*.thrbackup)")
     );
     if (filePath.isEmpty()) return;

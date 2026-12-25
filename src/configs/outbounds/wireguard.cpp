@@ -62,15 +62,27 @@ namespace Configs {
             addresses = kept;
         }
 
-        // Full tunnels also come as halves (0.0.0.0/1 + 128.0.0.0/1) or as "everything but the LAN" lists.
-        bool wireguardFullTunnel(const QStringList& allowedIps) {
-            double v4 = 0, v6 = 0;
-            for (const auto& cidr : allowedIps) {
-                const auto [network, prefix] = QHostAddress::parseSubnet(cidr);
-                if (prefix < 0) continue;
-                (network.protocol() == QAbstractSocket::IPv4Protocol ? v4 : v6) += std::ldexp(1.0, -prefix);
+        QStringList wireguardAllowed(const QStringList &ips, const QStringList &local) {
+            bool v4 = false, v6 = false;
+            for (const auto &value : local) {
+                const auto address = QHostAddress(value.section('/', 0, 0).trimmed());
+                v4 |= address.protocol() == QAbstractSocket::IPv4Protocol;
+                v6 |= address.protocol() == QAbstractSocket::IPv6Protocol;
             }
-            return v4 >= 0.5 || v6 >= 0.5;
+            QStringList result;
+            if (ips.isEmpty()) {
+                if (v4) result << "0.0.0.0/0";
+                if (v6) result << "::/0";
+                return result;
+            }
+            for (const auto &ip : ips) {
+                const auto [network, prefix] = QHostAddress::parseSubnet(ip.trimmed());
+                if (prefix < 0) return {};
+                if ((v4 && network.protocol() == QAbstractSocket::IPv4Protocol)
+                    || (v6 && network.protocol() == QAbstractSocket::IPv6Protocol))
+                    result << ip.trimmed();
+            }
+            return result;
         }
 
         // Go decodes a JSON string into []uint8 as base64.
@@ -124,11 +136,6 @@ namespace Configs {
                 if (from && to && *from >= 0 && *to >= 0) low = *from, high = *to;
             }
             return {int(std::min({low, high, cap})), int(std::min(std::max(low, high), cap))};
-        }
-
-        void wireguardSplitTunnelWarn(const QString& field, const QStringList& allowedIps) {
-            if (allowedIps.isEmpty() || wireguardFullTunnel(allowedIps)) return;
-            ParseDiag::Warn(field, QCoreApplication::translate("Validation", "Ignored; Throne sends all traffic of this profile through the tunnel."), allowedIps.join(", "));
         }
 
         // A number, "n" or "lo-hi", or sing-box-extended's {"from": lo, "to": hi}.
@@ -480,6 +487,7 @@ namespace Configs {
             }
             query.addQueryItem("reserved", reservedStr.join("-"));
         }
+        if (!allowed_ips.isEmpty()) query.addQueryItem("allowed_ips", queryText(allowed_ips.join(",")));
         if (!persistent_keepalive.isEmpty()) query.addQueryItem("persistent_keepalive_interval", queryText(persistent_keepalive));
         return query.toString();
     }
@@ -492,6 +500,7 @@ namespace Configs {
         if (!pre_shared_key.isEmpty()) object["pre_shared_key"] = pre_shared_key;
         if (!reserved.isEmpty()) object["reserved"] = QListInt2QJsonArray(reserved);
         WriteKeepalive(object);
+        if (!allowed_ips.isEmpty()) object["allowed_ips"] = QJsonArray::fromStringList(allowed_ips);
         return object;
     }
 
@@ -626,7 +635,7 @@ namespace Configs {
                     ParseDiag::Warn("[Peer]", QCoreApplication::translate("Validation", "Only one of the %1 [Peer] sections is used.").arg(peers.size()),
                                     server.isEmpty() ? QString() : ::DisplayAddress(server, server_port));
                 }
-                wireguardSplitTunnelWarn("AllowedIPs", kept.allowedIps);
+                peer->allowed_ips = kept.allowedIps;
             }
             FixAddress();
             wireguardDropBadAddresses(address);
@@ -736,7 +745,7 @@ namespace Configs {
         for (const auto& [key, value] : query.queryItems(QUrl::FullyDecoded)) {
             if (key.toLower().remove(u'_') == QLatin1String("allowedips")) allowedIps << QString(value).remove(u' ').split(u',', Qt::SkipEmptyParts);
         }
-        wireguardSplitTunnelWarn("allowed_ips", allowedIps);
+        peer->allowed_ips = allowedIps;
         const bool explicitJunk = query.hasQueryItem("jc") || query.hasQueryItem("jmin") || query.hasQueryItem("jmax");
         wireguardXrayNoise(*this, QueryValue(query, "wnoise").trimmed(), QueryValue(query, "wnoisecount").toStdString(),
                            QueryValue(query, "wpayloadsize").toStdString(), explicitJunk);
@@ -764,7 +773,7 @@ namespace Configs {
                 if (first.contains("server_port")) first.insert("port", first.value("server_port"));
             }
             peer->ParseFromJson(first);
-            wireguardSplitTunnelWarn("peers[0].allowed_ips", JsonStringList(first.value("allowed_ips"), "peers[0].allowed_ips"));
+            peer->allowed_ips = JsonStringList(first.value("allowed_ips"), "peers[0].allowed_ips");
             if (peers.size() > 1 && ParseDiag::Active()) {
                 ParseDiag::Warn("peers", QCoreApplication::translate("Validation", "Only the first of the %1 peers is used.").arg(peers.size()));
             }
@@ -775,6 +784,7 @@ namespace Configs {
                 if (object.contains(from)) legacy[to] = object[from];
             }
             peer->ParseFromJson(legacy);
+            peer->allowed_ips = JsonStringList(object.value("allowed_ips"), "allowed_ips");
         }
         // Listable: the core accepts a bare string as well as an array.
         if (object.contains("address")) address = JsonStringList(object["address"], "address");
@@ -844,7 +854,7 @@ namespace Configs {
             if (wireguardClashHasReserved(reserved)) wireguardClashReserved(*reserved, peer->reserved);
             QStringList allowedIps;
             for (const auto& ip : first.allowed_ips) allowedIps << QString::fromStdString(ip).remove(' ').split(',', Qt::SkipEmptyParts);
-            wireguardSplitTunnelWarn("peers[0].allowed-ips", allowedIps);
+            peer->allowed_ips = allowedIps;
             if (object.peers.size() > 1) {
                 ParseDiag::Warn("peers", QCoreApplication::translate("Validation", "Only the first of the %1 peers is used.").arg(object.peers.size()));
             }
@@ -995,6 +1005,10 @@ namespace Configs {
         if (!amneziaObj.isEmpty()) object["amnezia_wg"] = amneziaObj;
 
         auto peerObj = peer->Build().object;
+        const auto networks = wireguardAllowed(peer->allowed_ips, address);
+        if (!peer->allowed_ips.isEmpty() && networks.isEmpty())
+            return {{}, QObject::tr("Invalid AllowedIPs or no matching local address family.")};
+        if (!networks.isEmpty()) peerObj["allowed_ips"] = QJsonArray::fromStringList(networks);
         if (!peerObj.isEmpty()) {
             object["peers"] = QJsonArray({peerObj});
         }

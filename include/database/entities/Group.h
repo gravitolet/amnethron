@@ -1,4 +1,5 @@
 #pragma once
+#include <QSet>
 #include <QDateTime>
 #include <QJsonObject>
 #include <QList>
@@ -49,7 +50,8 @@ namespace Configs
         latency = 0,
         dlSpeed,
         ulSpeed,
-        ipOut
+        ipOut,
+        speedProduct
     };
 
     enum class trafficBy : int {
@@ -162,8 +164,10 @@ namespace Configs
         QList<int> custom_order;
         // Shown first, in this order, whatever the sort; each keeps its place in the arrangement for when it is unpinned.
         QList<int> pinned;
+        QSet<int> auto_switch_profiles;
+        [[nodiscard]] QList<int> AutoSwitchProfiles() const;
         int scroll_last_profile = -1;
-        testBy test_sort_by = testBy::latency;
+        testBy test_sort_by = testBy::speedProduct;
         trafficBy traffic_sort_by = trafficBy::total;
         typeBy type_sort_by = typeBy::byType;
         // The order the profiles are kept in as they change; Raw keeps the custom arrangement.

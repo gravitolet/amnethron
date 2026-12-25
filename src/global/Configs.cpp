@@ -48,6 +48,12 @@ namespace Configs {
         if (dataManager->routesRepo->GetAllRouteProfileIds().empty()) {
             auto defaultRoute = RouteProfile::GetDefaultChain();
             dataManager->routesRepo->AddRouteProfile(defaultRoute);
+            auto bypass = RouteProfile::GetBypassRussiaChain();
+            if (dataManager->routesRepo->AddRouteProfile(bypass)) {
+                dataManager->settingsRepo->current_route_id = bypass->id;
+                dataManager->settingsRepo->active_routing = bypass->name;
+                dataManager->settingsRepo->Save();
+            }
         }
         // Once only, so lists the user deleted stay deleted.
         if (!dataManager->markersRepo->IsMarked(Markers::DefaultIpLists)) {

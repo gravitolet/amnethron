@@ -57,6 +57,9 @@ namespace Configs::SettingsSchema {
                 {"exit_country_lookup", &SettingsValues::exit_country_lookup},
                 {"exit_lookup_provider", &SettingsValues::exit_lookup_provider},
                 {"service_check_disabled", &SettingsValues::service_check_disabled, Portable, UiProfileList},
+                {"auto_switch_enabled", &SettingsValues::auto_switch_enabled, Host, UiMirrors},
+                {"auto_speedtest_update", &SettingsValues::auto_speedtest_update, Host, UiMirrors, IntRange{-10080, 10080}},
+                {"auto_switch_speed_threshold", &SettingsValues::auto_switch_speed_threshold, Host, UiMirrors, IntRange{0, 1000}},
                 {"url_test_timeout_ms", &SettingsValues::url_test_timeout_ms, Portable, NoEffect, IntRange{0, 60000}},
                 {"disable_tray", &SettingsValues::disable_tray, Host, UiTray},
                 // 0 runs the core's own maximum.

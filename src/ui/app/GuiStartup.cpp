@@ -9,6 +9,7 @@
 #include <QLocale>
 #include <QLocalSocket>
 #include <QTranslator>
+#include <QRegularExpression>
 #include <QUrl>
 
 #include "include/engine/app/InstanceServer.h"
@@ -55,6 +56,21 @@ namespace {
     };
 #endif
 
+    // Keep upstream translation keys usable, including external language packs.
+    class AppTranslator final : public QTranslator {
+    public:
+        bool isEmpty() const override { return false; }
+        QString translate(const char *context, const char *source, const char *hint, int n) const override {
+            auto text = QTranslator::translate(context, source, hint, n);
+            const auto key = QLatin1StringView(source);
+            if (!key.contains(QLatin1StringView("Throne")) || key == QLatin1StringView("Support Throne"))
+                return text;
+            // Keep protocol, file and resource identifiers intact.
+            static const QRegularExpression name(QStringLiteral(R"((?<![\w/\\])Throne(?!\w| API|\.\w|[/\\]))"));
+            if (text.isNull()) text = QString::fromUtf8(source);
+            return text.replace(name, QStringLiteral("AmneThron"));
+        }
+    };
     QTranslator *guiStartupTranslator = nullptr;
 
     void guiStartupLoadTranslate(const QString &locale) {
@@ -118,7 +134,7 @@ namespace {
         if (guiStartupTranslator != nullptr) {
             guiStartupTranslator->deleteLater();
         }
-        guiStartupTranslator = new QTranslator;
+        guiStartupTranslator = new AppTranslator;
         const QString diskPath = QCoreApplication::applicationDirPath()+"/translations/" + locale + ".qm";
         const QString qrcPath = ":/translations/" + locale + ".qm";
         bool loadOK=false;
@@ -128,9 +144,7 @@ namespace {
         if (!loadOK) {
             loadOK = guiStartupTranslator->load(qrcPath);
         }
-        if (loadOK) {
-            QCoreApplication::installTranslator(guiStartupTranslator);
-        }
+        QCoreApplication::installTranslator(guiStartupTranslator);
     }
 
 #ifdef Q_OS_WIN

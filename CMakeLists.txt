@@ -220,6 +220,7 @@ set(PROJECT_SOURCES
         src/ui/setting/Icon.cpp
 
         src/ui/mainWindow/mainwindow_setup.cpp
+        src/ui/mainWindow/mainwindow_autoswitch.cpp
         src/ui/mainWindow/mainwindow_events.cpp
         src/ui/mainWindow/mainwindow_groups.cpp
         src/ui/mainWindow/mainwindow_view.cpp
@@ -964,7 +965,7 @@ endif ()
 set_property(SOURCE "3rdparty/SQLiteCpp/src/sqlite3.c" PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
 set_property(SOURCE "3rdparty/monocypher/monocypher.c" PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
 # Listed mid-way, they would regroup every MSVC unity batch after them.
-set_property(SOURCE src/database/LocalProfileStorage.cpp src/ui/utils/ProfilesTableMotion.cpp src/ui/utils/MotionPrefs.cpp src/ui/widget/DataView.cpp src/ui/widget/BusySpinner.cpp
+set_property(SOURCE src/ui/mainWindow/mainwindow_autoswitch.cpp src/database/LocalProfileStorage.cpp src/ui/utils/ProfilesTableMotion.cpp src/ui/utils/MotionPrefs.cpp src/ui/widget/DataView.cpp src/ui/widget/BusySpinner.cpp
              src/api/DataStream.cpp PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
 
 # Verified to link. OMIT_VIRTUALTABLE/VIEW/ANALYZE/CTE/WINDOWFUNC/DECLTYPE all break this build.

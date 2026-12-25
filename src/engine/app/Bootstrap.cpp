@@ -221,6 +221,17 @@ namespace Engine::Bootstrap {
 #endif
         // Keep AppConfigLocation stable when upgrading from AmneThron 0.1.18.
         QCoreApplication::setApplicationName("Throne");
+#ifdef Q_OS_WIN
+        // All-users installations have always kept a separate database per user,
+        // even when the current process can write to Program Files.
+        for (const auto *variable : {"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"}) {
+            const auto root = QDir::fromNativeSeparators(qEnvironmentVariable(variable));
+            if (!root.isEmpty() && res.wd.absolutePath().startsWith(QDir::cleanPath(root) + '/', Qt::CaseInsensitive)) {
+                res.useAppdata = true;
+                break;
+            }
+        }
+#endif
         if (res.useAppdata) {
             if (!res.appdataDir.isEmpty()) {
                 res.wd.setPath(relativeBase.absoluteFilePath(res.appdataDir));

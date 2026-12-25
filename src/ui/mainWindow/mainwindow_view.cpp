@@ -352,6 +352,7 @@ void MainWindow::refresh_status(const QString &traffic_update) {
     ui->label_inbound->setText(tr("Mixed: %1").arg(inbound_disabled ? tr("Disabled") : display_socks));
     ui->label_inbound->setToolTip(inbound_tip);
     syncConnectionSourceColumn();
+    syncAutoSwitch();
     ui->checkBox_VPN->setChecked(settings->spmode_vpn);
     ui->checkBox_SystemProxy->setChecked(settings->spmode_system_proxy);
     if (select_mode) {
@@ -696,6 +697,7 @@ void MainWindow::refresh_proxy_list_impl(const QList<int>& ids, bool mayNeedRese
         MW_show_log("Could not find current group!");
         return;
     }
+    if (ids.isEmpty() || mayNeedReset) refreshAutoSelection();
     refresh_proxy_list_impl_refresh_data(ids, mayNeedReset);
     refresh_sort_indicator();
     if (ids.isEmpty() || profileRowsNeedRefit(ids)) refresh_proxy_list_column_size();

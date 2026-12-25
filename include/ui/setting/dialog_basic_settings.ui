@@ -889,6 +889,33 @@
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_subscriptions">
        <item>
+        <widget class="QGroupBox" name="auto_switch_box">
+         <property name="title"><string>Automatic server selection</string></property>
+         <layout class="QGridLayout" name="auto_switch_grid">
+          <item row="0" column="0"><widget class="QCheckBox" name="auto_switch_enabled">
+           <property name="text"><string>Auto-switch</string></property>
+          </widget></item>
+          <item row="0" column="1"><widget class="QLabel" name="auto_switch_gain_label">
+           <property name="text"><string>Minimum speed gain (%)</string></property>
+           <property name="toolTip"><string>Compare download speed multiplied by upload speed</string></property>
+          </widget></item>
+          <item row="0" column="2"><widget class="QSpinBox" name="auto_switch_speed_threshold">
+           <property name="maximum"><number>1000</number></property>
+          </widget></item>
+          <item row="1" column="0"><widget class="QCheckBox" name="auto_speedtest_enable">
+           <property name="text"><string>Test selected servers periodically</string></property>
+          </widget></item>
+          <item row="1" column="1"><widget class="QLabel" name="auto_speedtest_interval_label">
+           <property name="text"><string>Interval (minutes)</string></property>
+          </widget></item>
+          <item row="1" column="2"><widget class="QSpinBox" name="auto_speedtest_update">
+           <property name="minimum"><number>5</number></property>
+           <property name="maximum"><number>10080</number></property>
+          </widget></item>
+         </layout>
+        </widget>
+       </item>
+       <item>
         <widget class="QGroupBox" name="sub_auto_update_box">
          <property name="title">
           <string>Auto Update</string>

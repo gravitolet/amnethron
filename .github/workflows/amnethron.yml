@@ -1,7 +1,7 @@
 name: AmneThron Windows x64
 on:
   push:
-    branches: [integration/throne-59ce930]
+    branches: ['release/amnethron-*']
   workflow_dispatch:
 
 permissions:
@@ -12,6 +12,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect offline rules and presets
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/srslist.h" https://raw.githubusercontent.com/throneproj/routeprofiles/fe88c6d0ca4aba0d51f546defb7addaab63c4669/srslist.h
+          python3 script/fetch_windows_rulesets.py "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: win64-rules
+          path: deployment/windows-amd64
+          if-no-files-found: error
+          retention-days: 3
+
   core:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -77,19 +95,26 @@ jobs:
           if (!$vs) { throw 'VS 2022 not found' }
           "VSROOT=$vs" >> $env:GITHUB_ENV
       - uses: actions/cache@v6.1.0
+        id: app
+        with:
+          key: win64-gui-qt6121-v1-${{ env.INPUT_VERSION }}-${{ hashFiles('3rdparty/**', 'cmake/**', 'CMakeLists.txt', 'core/gen/**', 'include/**', 'res/**', 'src/**') }}
+          path: deployment/windows-amd64/Throne.exe
+      - uses: actions/cache@v6.1.0
         id: qt
+        if: steps.app.outputs.cache-hit != 'true'
         with:
           key: win64-qt-6.12.1-legacy-86a5e9d-0cc10ca
           path: |
             qt.7z
             openssl.7z
       - name: Fetch Qt and OpenSSL
-        if: steps.qt.outputs.cache-hit != 'true'
+        if: steps.app.outputs.cache-hit != 'true' && steps.qt.outputs.cache-hit != 'true'
         shell: bash
         run: |
           curl -fsSL --retry 3 -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_6.12.1_legacy/Qt_6.12.1_legacy_x64.7z
           curl -fsSL --retry 3 -o openssl.7z https://github.com/throneproj/env_windows_legacy/releases/download/latest/openssl_x64.7z
       - name: Verify dependencies and include the dashboard
+        if: steps.app.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -102,6 +127,7 @@ jobs:
           test -f res/dashboard/index.html
           curl -fsSL --retry 3 -o "$(cygpath -u "$BUILD_DIR")/srslist.h" https://raw.githubusercontent.com/throneproj/routeprofiles/fe88c6d0ca4aba0d51f546defb7addaab63c4669/srslist.h
       - name: Build AmneThron
+        if: steps.app.outputs.cache-hit != 'true'
         shell: cmd
         run: |
           call "%VSROOT%\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
@@ -117,3 +143,12 @@ jobs:
           $vi = (Get-Item "$dir/Throne.exe").VersionInfo
           if ("$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)" -ne $env:INPUT_VERSION -or $vi.ProductName -ne 'AmneThron') { throw "Invalid product version $vi" }
           Write-Output "$($vi.ProductName) $env:INPUT_VERSION"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: win64-runtime
+          path: |
+            deployment/windows-amd64/Throne.exe
+            deployment/windows-amd64/ThroneCore.exe
+            deployment/windows-amd64/libcronet.dll
+          if-no-files-found: error
+          retention-days: 3

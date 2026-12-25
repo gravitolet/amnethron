@@ -118,6 +118,7 @@ namespace Configs {
         static QJsonObject TranslateRawOutbounds(const QJsonObject& route, const std::map<int, QString>& outboundMap);
 
         static std::shared_ptr<RouteProfile> GetDefaultChain();
+        static std::shared_ptr<RouteProfile> GetBypassRussiaChain();
 
         // The positional placeholder paired with an endpoint, correlated by type + outboundID.
         static std::shared_ptr<RouteRule> MakeEndpointRule(int endpointProfileID);

@@ -316,6 +316,16 @@ private:
     std::atomic<bool> m_dataViewFlushQueued = false;
     DataViewGenerator dataViewGenerator_;
     QTimer *m_testSummaryTimer = nullptr;
+    QTimer *m_autoSpeed = nullptr;
+    bool m_trafficCheck = false;
+    int m_trafficFailures = 0;
+    quint64 m_connectionGeneration = 0;
+    void setupAutoSwitch();
+    void syncAutoSwitch();
+    void refreshAutoSelection();
+    void testGroupSpeed(const QList<int> &ids, bool current = false, bool interactive = true);
+    void checkTraffic();
+    void switchServer(int id, bool failed);
     // The panel the running test seeded last; its summary is read back from the profiles when the run ends.
     struct TestPanelSeed {
         Engine::TestKind kind = Engine::TestKind::Latency;

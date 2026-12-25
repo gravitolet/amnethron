@@ -449,6 +449,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     ui->runtime_tab->layout()->addWidget(runtimeScroll);
 
     profilesTableModel = new ProfilesTableModel(this);
+    setupAutoSwitch();
     // A profile fed by an IP list shows the list's first entry, which any list change can move.
     const auto refreshEffectiveAddresses = [this] {
         profilesTableModel->invalidateAddresses();
@@ -518,9 +519,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
         const bool sameColumn = ProfilesTableModel::columnOfSort(*group) == logicalIndex;
         if (logicalIndex == ProfilesTableModel::ColExitIP) group->test_sort_by = Configs::testBy::ipOut;
         else if (logicalIndex == ProfilesTableModel::ColSpeed &&
-                 group->test_sort_by != Configs::testBy::dlSpeed && group->test_sort_by != Configs::testBy::ulSpeed)
-            group->test_sort_by = Configs::testBy::dlSpeed;
+                 group->test_sort_by != Configs::testBy::dlSpeed && group->test_sort_by != Configs::testBy::ulSpeed &&
+                 group->test_sort_by != Configs::testBy::speedProduct)
+            group->test_sort_by = Configs::testBy::speedProduct;
         if (sameColumn) action.descending = !group->sort.descending;
+        else if (logicalIndex == ProfilesTableModel::ColSpeed) action.descending = true;
         sortCurrentGroup(action);
     });
     m_columnWidthSave = new QTimer(this);
@@ -614,7 +617,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
                 switch (*testKind) {
                     case Engine::TestKind::Latency: tests()->runUrlTests(profileIds); break;
                     case Engine::TestKind::Ip: tests()->runIpTests(profileIds); break;
-                    case Engine::TestKind::Speed: tests()->runSpeedTests(profileIds); break;
+                    case Engine::TestKind::Speed: testGroupSpeed(profileIds); break;
                     case Engine::TestKind::Service: break;
                 }
                 return nullptr;
@@ -694,6 +697,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
 
             struct SortOption { int value; QString label; };
             QList<SortOption> options = {
+                { static_cast<int>(Configs::testBy::speedProduct), tr("Download × Upload") },
                 { static_cast<int>(Configs::testBy::dlSpeed), tr("Download speed") },
                 { static_cast<int>(Configs::testBy::ulSpeed), tr("Upload speed") }
             };
@@ -940,16 +944,16 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     {
         if (runningSnapshot() != nullptr)
         {
-            tests()->runSpeedTests({}, true);
+            testGroupSpeed({}, true);
         }
     });
     connect(ui->actionSpeedtest_Selected, &QAction::triggered, this, [=,this]()
     {
-        tests()->runSpeedTests(get_now_selected_list());
+        testGroupSpeed(get_now_selected_list());
     });
     connect(ui->actionSpeedtest_Group, &QAction::triggered, this, [=,this]()
     {
-        tests()->runSpeedTests(Configs::dataManager->groupsRepo->CurrentGroup()->DisplayedProfiles());
+        testGroupSpeed(Configs::dataManager->groupsRepo->CurrentGroup()->DisplayedProfiles());
     });
     connect(ui->actionResolve_Selected_Out_IP, &QAction::triggered, this, [=,this]() {
         tests()->runIpTests(get_now_selected_list());

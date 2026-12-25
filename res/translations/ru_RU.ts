@@ -1613,6 +1613,30 @@ Throne will restart to complete the restore.</source>
         <source>TLS engine</source>
         <translation>Движок TLS</translation>
     </message>
+    <message>
+        <source>Automatic server selection</source>
+        <translation>Автоматический выбор сервера</translation>
+    </message>
+    <message>
+        <source>Auto-switch</source>
+        <translation>Автопереключение</translation>
+    </message>
+    <message>
+        <source>Minimum speed gain (%)</source>
+        <translation>Минимальный прирост скорости (%)</translation>
+    </message>
+    <message>
+        <source>Compare download speed multiplied by upload speed</source>
+        <translation>Сравнивать произведение скоростей загрузки и отдачи</translation>
+    </message>
+    <message>
+        <source>Test selected servers periodically</source>
+        <translation>Периодически проверять выбранные серверы</translation>
+    </message>
+    <message>
+        <source>Interval (minutes)</source>
+        <translation>Интервал (мин)</translation>
+    </message>
 </context>
 <context>
     <name>DialogEditGroup</name>
@@ -9076,6 +9100,18 @@ Close without saving?</source>
 <context>
     <name>MainWindow</name>
     <message>
+        <source>Download × Upload</source>
+        <translation>Загрузка × отдача</translation>
+    </message>
+    <message>
+        <source>Installer verification failed (SHA-256).</source>
+        <translation>Контрольная сумма установщика не совпала (SHA-256).</translation>
+    </message>
+    <message>
+        <source>Failed to start installer</source>
+        <translation>Не удалось запустить установщик</translation>
+    </message>
+    <message>
         <source>Changing the order will prevent you from restoring the order before sorting. Are you sure you want to change the order?</source>
         <translation>После изменения порядка восстановить порядок до сортировки будет невозможно. Вы уверены, что хотите изменить порядок?</translation>
     </message>
@@ -10929,6 +10965,26 @@ Error: %2</source>
         <source>Search logs</source>
         <translation>Поиск по логам</translation>
     </message>
+    <message>
+        <source>All</source>
+        <translation>Все</translation>
+    </message>
+    <message>
+        <source>Select all servers for auto-switch</source>
+        <translation>Выбрать все серверы для автопереключения</translation>
+    </message>
+    <message>
+        <source>Auto-switch</source>
+        <translation>Автопереключение</translation>
+    </message>
+    <message>
+        <source>Selected for auto-switch: %1 of %2</source>
+        <translation>Выбрано для автопереключения %1 из %2</translation>
+    </message>
+    <message>
+        <source>Auto-switch to %1</source>
+        <translation>Автопереключение на %1</translation>
+    </message>
 </context>
 <context>
     <name>OtpItem</name>
@@ -11034,6 +11090,14 @@ Error: %2</source>
         <source>The network was down during the test, so it says nothing about this profile.</source>
         <translation>Во время теста сеть была недоступна, поэтому о профиле ничего не известно.</translation>
     </message>
+    <message>
+        <source>Include in automatic server selection and periodic speed tests</source>
+        <translation>Учитывать при автовыборе сервера и периодических проверках скорости</translation>
+    </message>
+    <message>
+        <source>Unavailable</source>
+        <translation>Недоступен</translation>
+    </message>
 </context>
 <context>
     <name>ProxyItem</name>
@@ -11055,6 +11119,10 @@ Error: %2</source>
 </context>
 <context>
     <name>QObject</name>
+    <message>
+        <source>Invalid AllowedIPs or no matching local address family.</source>
+        <translation>Проверьте AllowedIPs. Диапазоны должны соответствовать локальному адресу IPv4 или IPv6.</translation>
+    </message>
     <message>
         <source>The selected TLS version is not supported on this system.</source>
         <translation>Выбранная версия TLS не поддерживается в этой системе.</translation>

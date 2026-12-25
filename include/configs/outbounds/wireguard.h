@@ -31,6 +31,7 @@ namespace Configs
         QList<int> reserved;
         // Seconds, or an AmneziaWG 3.0 range such as "22-30".
         QString persistent_keepalive;
+        QStringList allowed_ips;
 
         bool ParseFromLink(const QString& link) override;
         bool ParseFromJson(const QJsonObject& object) override;

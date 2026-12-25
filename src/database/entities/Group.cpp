@@ -150,6 +150,14 @@ namespace Configs
         calculated_column_width.clear();
     }
 
+    QList<int> Group::AutoSwitchProfiles() const {
+        QList<int> selected;
+        for (int id : profiles) {
+            if (auto_switch_profiles.contains(id)) selected.append(id);
+        }
+        return selected;
+    }
+
     QList<int> Group::Profiles() const {
         return profiles;
     }
@@ -270,7 +278,9 @@ namespace Configs
                 } else if (method == GroupSortMethod::ByTestResult) {
                     if (group.test_sort_by == testBy::dlSpeed) key.number = bitrateToBps(profile->dl_speed);
                     else if (group.test_sort_by == testBy::ulSpeed) key.number = bitrateToBps(profile->ul_speed);
-                    else key.text = profile->ip_out;
+                    else if (group.test_sort_by == testBy::speedProduct) {
+                        key.number = std::max(0.0, bitrateToBps(profile->dl_speed)) * std::max(0.0, bitrateToBps(profile->ul_speed));
+                    } else key.text = profile->ip_out;
                 } else if (method == GroupSortMethod::ByTraffic) {
                     if (group.traffic_sort_by == trafficBy::dl) key.number = static_cast<double>(profile->traffic_downlink);
                     else if (group.traffic_sort_by == trafficBy::ul) key.number = static_cast<double>(profile->traffic_uplink);
@@ -501,6 +511,7 @@ namespace Configs
             return false;
         }
         profiles.append(ID);
+        auto_switch_profiles.insert(ID);
         return true;
     }
 
@@ -513,6 +524,7 @@ namespace Configs
         for (auto profileID : IDs) {
             if (!currentProfiles.contains(profileID)) {
                 profiles.append(profileID);
+                auto_switch_profiles.insert(profileID);
             }
         }
         return true;
@@ -524,6 +536,7 @@ namespace Configs
         if (!HasProfile(ID)) return false;
         profiles.removeAll(ID);
         pinned.removeAll(ID);
+        auto_switch_profiles.remove(ID);
         custom_order.removeAll(ID);
         return true;
     }
@@ -541,6 +554,7 @@ namespace Configs
             }
         }
         profiles = newIDs;
+        auto_switch_profiles.subtract(toDel);
         pinned.removeIf([&toDel](int id) { return toDel.contains(id); });
         custom_order.removeIf([&toDel](int id) { return toDel.contains(id); });
         return true;

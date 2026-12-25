@@ -1,3 +1,4 @@
+#include "include/database/entities/Group.h"
 #include "include/engine/tests/TestRunner.h"
 
 #include "include/api/RPC.h"
@@ -1286,8 +1287,12 @@ namespace Engine {
                 testRunnerLogError(policy_, interactive_.load(), claimed, MainWindowTr::tr("[%1] speed test error: %2"), ent, error);
             }
             updates.append({ent, [dl, ul](Configs::Profile& p) {
-                p.dl_speed = dl;
-                p.ul_speed = ul;
+                p.dl_speed = dl.trimmed().startsWith('-') ? QStringLiteral("N/A") : dl;
+                p.ul_speed = ul.trimmed().startsWith('-') ? QStringLiteral("N/A") : ul;
+                if (Configs::bitrateToBps(p.dl_speed) > 0 || Configs::bitrateToBps(p.ul_speed) > 0) {
+                    p.is_broken = false;
+                    if (p.IsUnavailable()) p.SetLatency(0);
+                }
             }});
             stored.insert(entid);
         }

@@ -33,6 +33,9 @@ namespace Configs {
         // Service Check ids turned off; checks that a newer definitions revision adds stay on.
         QStringList service_check_disabled = {};
         int url_test_timeout_ms = 5000;
+        bool auto_switch_enabled = false;
+        int auto_speedtest_update = -60; // minutes, negative when disabled
+        int auto_switch_speed_threshold = 20;
         bool disable_tray = false;
         int test_concurrent = 10;
         int current_group = 0;
@@ -197,7 +200,7 @@ namespace Configs {
         int remember_id = NoProfileId;
         // The latest profile that connected; unlike remember_id, a manual stop keeps it.
         int last_connected_id = NoProfileId;
-        bool remember_enable = false;
+        bool remember_enable = true;
         bool windows_set_admin = false;
         QMap<QString, QKeySequence> shortcuts;
 
@@ -207,9 +210,9 @@ namespace Configs {
         int route_auto_update = -1440;
         qint64 route_auto_update_last = 0;
         QString remote_dns = "https://8.8.8.8/dns-query";
-        bool remote_dns_disable_ipv6 = false;
-        QString direct_dns = "localhost";
-        bool direct_dns_disable_ipv6 = false;
+        bool remote_dns_disable_ipv6 = true;
+        QString direct_dns = "77.88.8.8";
+        bool direct_dns_disable_ipv6 = true;
         // Servers typed into the remote / direct DNS fields, newest first.
         QStringList remote_dns_history = {};
         QStringList direct_dns_history = {};
