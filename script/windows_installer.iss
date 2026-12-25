@@ -15,20 +15,20 @@
 #endif
 
 [Setup]
-AppId={{29950A94-3C8D-4043-9E00-36AB69F78042}
-AppName=Throne
+AppId={{8E009B86-B83D-40EA-9A85-12A17C379FC5}
+AppName=AmneThron
 AppVersion={#AppVersion}
-AppVerName=Throne {#AppVersion}
-AppPublisher=Throne
+AppVerName=AmneThron {#AppVersion}
+AppPublisher=AmneThron
 VersionInfoVersion={#AppVersionMajor}.{#AppVersionMinor}.{#AppVersionPatch}.{#AppVersionBuild}
-VersionInfoProductName=Throne
-VersionInfoDescription=Throne Setup
+VersionInfoProductName=AmneThron
+VersionInfoDescription=AmneThron Setup
 VersionInfoCopyright=Throne
 SourceDir=..
-OutputDir=deployment
-OutputBaseFilename=ThroneSetup
+OutputDir=deployment\installer
+OutputBaseFilename=ThroneSetup-{#AppVersion}
 SetupIconFile=res\Throne.ico
-UninstallDisplayName=Throne
+UninstallDisplayName=AmneThron
 UninstallDisplayIcon={app}\Throne.exe
 WizardStyle=modern
 PrivilegesRequired=lowest
@@ -36,7 +36,8 @@ PrivilegesRequiredOverridesAllowed=dialog
 DefaultDirName={code:DefaultInstallDir}
 DirExistsWarning=no
 DisableProgramGroupPage=yes
-ArchitecturesInstallIn64BitMode=win64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=force
 RestartApplications=no
 ; Uninstall removes the associations Throne registers at runtime, so Explorer has to reload them.
@@ -49,26 +50,29 @@ LZMANumBlockThreads=4
 LZMABlockSize=118784
 
 [Messages]
-SelectDirBrowseLabel=To continue, click Next. If the folder you choose is not named Throne, Setup creates a Throne folder inside it, so uninstalling only ever removes Throne's own folder.
+SelectDirBrowseLabel=Choose a folder for AmneThron. Existing AmneThron installations keep their data directory.
 
 [Files]
-Source: "deployment\windows-amd64\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion; Check: IsX64OS
-Source: "deployment\windows-arm64\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion; Check: IsArm64
-Source: "deployment\windows-386\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion; Check: IsX86OS
-Source: "deployment\windows-amd64\rule-sets\*"; DestDir: "{app}\rule-sets"; Flags: ignoreversion
+Source: "deployment\windows-amd64\Throne.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "deployment\windows-amd64\ThroneCore.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "deployment\windows-amd64\libcronet.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "deployment\windows-amd64\rulesets\*.srs"; DestDir: "{app}\rulesets"; Flags: ignoreversion
+Source: "deployment\windows-amd64\rule-sets\Profile_*"; DestDir: "{app}\rule-sets"; Flags: ignoreversion
+Source: "deployment\windows-amd64\rule-sets\Bypass_*"; DestDir: "{app}\rule-sets"; Flags: ignoreversion
+Source: "deployment\windows-amd64\rule-sets\Proxy_*"; DestDir: "{app}\rule-sets"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Throne"; Filename: "{app}\Throne.exe"
-Name: "{autodesktop}\Throne"; Filename: "{app}\Throne.exe"
+Name: "{autoprograms}\AmneThron"; Filename: "{app}\Throne.exe"
+Name: "{autodesktop}\AmneThron"; Filename: "{app}\Throne.exe"
 
 [Registry]
-Root: HKA; Subkey: "Software\Throne"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\AmneThron"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletekey
 
 [UninstallDelete]
 Type: files; Name: "{app}\updater.old"
 
 [Run]
-Filename: "{app}\Throne.exe"; Description: "{cm:LaunchProgram,Throne}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\Throne.exe"; Description: "{cm:LaunchProgram,AmneThron}"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
 ; Removes this user's elevated-core task and protected ThroneCore copy; asks for UAC only when there is one.
@@ -104,20 +108,30 @@ begin
   Result := CompareText(RemoveBackslashUnlessRoot(Dir), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0;
 end;
 
-// An NSIS install keeps its folder, since Throne's config lives next to the exe.
+// Only the 0.1.x NSIS fork used this version series. Leave an original Throne installation alone.
+function LegacyAmneThron(var Dir: String): Boolean;
+var
+  Version: String;
+begin
+  Result := LegacyValue(LegacyUninstall, 'DisplayVersion', Version) and
+    (Pos('0.1.', Version) = 1) and LegacyValue(LegacyUninstall, 'InstallLocation', Dir) and
+    (CompareText(ExtractFileName(RemoveBackslashUnlessRoot(Dir)), 'Throne') = 0) and
+    FileExists(AddBackslash(Dir) + 'Throne.exe');
+end;
+
 function DefaultInstallDir(Param: String): String;
 begin
-  if LegacyValue('Throne', 'InstallPath', Result) then
+  if LegacyAmneThron(Result) then
     Exit;
   if IsAdminInstallMode then
-    Result := ExpandConstant('{autopf}\Throne')
+    Result := ExpandConstant('{autopf}\AmneThron')
   else
-    Result := ExpandConstant('{localappdata}\Throne');
+    Result := ExpandConstant('{localappdata}\AmneThron');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
-  Dir, Probe: String;
+  Dir, Probe, Previous: String;
   Created: Boolean;
 begin
   Result := True;
@@ -125,9 +139,11 @@ begin
     Exit;
   Dir := RemoveBackslashUnlessRoot(WizardDirValue);
   // Uninstalling can delete <dir>\config, so Throne must get a folder of its own.
-  if CompareText(ExtractFileName(Dir), 'Throne') <> 0 then
+  if (CompareText(ExtractFileName(Dir), 'AmneThron') <> 0) and
+     not (LegacyAmneThron(Previous) and SameAsApp(Previous)) and
+     not (RegQueryStringValue(HKA, 'Software\AmneThron', 'InstallPath', Previous) and SameAsApp(Previous)) then
   begin
-    Dir := AddBackslash(Dir) + 'Throne';
+    Dir := AddBackslash(Dir) + 'AmneThron';
     WizardForm.DirEdit.Text := Dir;
   end;
   if IsAdminInstallMode then
@@ -150,12 +166,17 @@ begin
   if CurStep <> ssPostInstall then
     Exit;
   // Otherwise the NSIS installer's Apps & Features entry and uninstall.exe outlive the migration and remove these files.
-  if LegacyValue(LegacyUninstall, 'InstallLocation', Dir) and SameAsApp(Dir) then
+  if LegacyAmneThron(Dir) and SameAsApp(Dir) then
+  begin
     if IsAdminInstallMode then
       RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, LegacyKey(LegacyUninstall))
     else
       RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyKey(LegacyUninstall));
-  DeleteFile(ExpandConstant('{app}\uninstall.exe'));
+    DeleteFile(ExpandConstant('{app}\uninstall.exe'));
+    DeleteFile(ExpandConstant('{autodesktop}\Throne.lnk'));
+    DeleteFile(ExpandConstant('{autoprograms}\Throne\Throne.lnk'));
+    RemoveDir(ExpandConstant('{autoprograms}\Throne'));
+  end;
 end;
 
 procedure StopThrone;
@@ -249,17 +270,14 @@ begin
     RemoveAssociations;
     RemoveCrashDumpKey('Throne.exe');
     RemoveCrashDumpKey('ThroneCore.exe');
-    DeleteUserData := SuppressibleMsgBox('Also delete your Throne profiles, settings and logs?' + #13#10#13#10 +
-      'Choose No if you plan to reinstall Throne later and want to keep them.', mbConfirmation, MB_YESNO, IDYES) = IDYES;
+    DeleteUserData := SuppressibleMsgBox('Also delete your AmneThron profiles, settings and logs?' + #13#10#13#10 +
+      'Choose No if you plan to reinstall AmneThron later and want to keep them.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
   end
   else if (CurUninstallStep = usPostUninstall) and DeleteUserData then
   begin
     if FileExists(App + '\config\throne.db') then
       DelTree(App + '\config', True, True, True);
-    // Where Throne keeps its config when its own folder is not writable (Qt's AppConfigLocation).
-    DelTree(ExpandConstant('{localappdata}\Throne\config'), True, True, True);
-    RemoveDir(ExpandConstant('{localappdata}\Throne'));
-    DelTree(ExpandConstant('{userappdata}\Throne'), True, True, True);
+    // AppData may be shared with another copy, so only offer to remove the local config.
     RemoveDir(App);
   end;
 end;

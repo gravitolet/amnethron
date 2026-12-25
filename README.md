@@ -1,37 +1,25 @@
 <div align="center">
 
-<img src="res/public/Throne.png" width="128" alt="Throne logo">
+<img src="res/public/Throne.png" width="128" alt="AmneThron logo">
 
-# Throne
+# AmneThron
 
 **Cross-platform Qt desktop proxy client, powered by [sing-box](https://github.com/SagerNet/sing-box)**
 
-[![Release](https://img.shields.io/github/v/release/throneproj/Throne?style=flat-square&label=release&color=2F80ED)](https://github.com/throneproj/Throne/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/throneproj/Throne/total?style=flat-square&logo=github&label=downloads)](https://github.com/throneproj/Throne/releases)
-[![Stars](https://img.shields.io/github/stars/throneproj/Throne?style=flat-square&logo=github&label=stars)](https://github.com/throneproj/Throne/stargazers)
-[![License](https://img.shields.io/github/license/throneproj/Throne?style=flat-square&color=6E7781)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/gravitolet/amnethron?style=flat-square&label=release&color=2F80ED)](https://github.com/gravitolet/amnethron/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/gravitolet/amnethron/total?style=flat-square&logo=github&label=downloads)](https://github.com/gravitolet/amnethron/releases)
+[![Stars](https://img.shields.io/github/stars/gravitolet/amnethron?style=flat-square&logo=github&label=stars)](https://github.com/gravitolet/amnethron/stargazers)
+[![License](https://img.shields.io/github/license/gravitolet/amnethron?style=flat-square&color=6E7781)](LICENSE)
 [![Telegram](https://img.shields.io/badge/Telegram-@ThroneProj-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://t.me/ThroneProj)
 [![Sponsor](https://img.shields.io/badge/Sponsor-Throne-EA4AAA?style=flat-square&logo=githubsponsors&logoColor=white)](#supporting-throne)
 
 </div>
 
-Throne manages proxy profiles and subscriptions, routes traffic with rule-based routing profiles, and works either as a system proxy or in Tun mode. It also runs headless, as a service or in a container, controlled with [thronectl](https://github.com/throneproj/Throne-api): see [Headless Throne](https://throneproj.github.io/headless/).
+AmneThron — версия [Throne](https://github.com/throneproj/Throne) для Windows 10 и 11 x64. В ней есть выбор серверов для автопереключения, периодические замеры скорости и защита локальных профилей средствами Windows.
 
-<p align="center">
-  <img width="1002" height="788" alt="image" src="https://github.com/user-attachments/assets/60205ed1-94d4-421d-a4f7-c1abe4b03d91" />
-</p>
+## Установка
 
-## Installation
-
-Portable ZIPs and installers for every platform are on [GitHub Releases](https://github.com/throneproj/Throne/releases). The [installation guide](https://throneproj.github.io/get_started/installation/) covers the rest, including the Linux install script, the APT and RPM repositories, the AUR, the other package managers and building from source.
-
-### macOS
-Apple platforms have a very strict security policy and since Throne does not have a signed certificate, you will have to remove the quarantine using `xattr -d com.apple.quarantine /path/to/throne.app`. Move `Throne.app` to `/Applications` before the first launch — the built-in privilege escalation opens `Terminal` to make the core setuid-root, and that step can fail while the app is still inside `~/Downloads`.
-
-The Homebrew cask (macOS 11 or newer, Apple Silicon and Intel) does both for you; update with `brew upgrade --cask throne`.
-```bash
-brew install --cask throneproj/tap/throne
-```
+Скачайте установщик [последней версии AmneThron](https://github.com/gravitolet/amnethron/releases/latest). Перед обновлением сохраните резервную копию настроек. При обновлении с версии 0.1.18 используйте прежний режим установки и ту же учётную запись Windows. Имя файла приложения остаётся `Throne.exe`.
 
 ## Supported protocols
 

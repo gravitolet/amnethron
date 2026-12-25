@@ -55,6 +55,9 @@ namespace Configs {
         
         void createTables() const;
 
+        QString outboundJsonForStorage(int gid, const QString &json) const;
+        QString outboundJsonFromStorage(const QString &json) const;
+        bool shouldEncryptOutboundJson(int gid) const;
         bool profilesColumnExists(const char* columnName) const;
 
         int NewProfileID() const;
@@ -68,6 +71,7 @@ namespace Configs {
         explicit ProfilesRepo(Database& database);
 
         ~ProfilesRepo();
+        void NormalizeLocalProfileStorageEncryption() const;
 
         ProfilesRepo(const ProfilesRepo&) = delete;
         ProfilesRepo& operator=(const ProfilesRepo&) = delete;

@@ -202,7 +202,7 @@ namespace Engine::Bootstrap {
     }
 
     void SetSoftwareNames() {
-        software_name = "Throne";
+        software_name = "AmneThron";
         software_core_name = "sing-box";
     }
 
@@ -219,6 +219,7 @@ namespace Engine::Bootstrap {
 #ifdef NKR_CPP_USE_APPDATA
         res.useAppdata = true;
 #endif
+        // Keep AppConfigLocation stable when upgrading from AmneThron 0.1.18.
         QCoreApplication::setApplicationName("Throne");
         if (res.useAppdata) {
             if (!res.appdataDir.isEmpty()) {

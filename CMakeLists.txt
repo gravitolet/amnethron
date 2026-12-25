@@ -755,6 +755,7 @@ set(PROJECT_SOURCES
         src/database/entities/EndpointSource.cpp
 
         src/database/ProfilesRepo.cpp
+        src/database/LocalProfileStorage.cpp
         src/database/GroupsRepo.cpp
         src/database/RoutesRepo.cpp
         src/database/OtpProfilesRepo.cpp
@@ -963,7 +964,7 @@ endif ()
 set_property(SOURCE "3rdparty/SQLiteCpp/src/sqlite3.c" PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
 set_property(SOURCE "3rdparty/monocypher/monocypher.c" PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
 # Listed mid-way, they would regroup every MSVC unity batch after them.
-set_property(SOURCE src/ui/utils/ProfilesTableMotion.cpp src/ui/utils/MotionPrefs.cpp src/ui/widget/DataView.cpp src/ui/widget/BusySpinner.cpp
+set_property(SOURCE src/database/LocalProfileStorage.cpp src/ui/utils/ProfilesTableMotion.cpp src/ui/utils/MotionPrefs.cpp src/ui/widget/DataView.cpp src/ui/widget/BusySpinner.cpp
              src/api/DataStream.cpp PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
 
 # Verified to link. OMIT_VIRTUALTABLE/VIEW/ANALYZE/CTE/WINDOWFUNC/DECLTYPE all break this build.
@@ -1018,3 +1019,12 @@ target_link_libraries(Throne PRIVATE
 )
 
 qt_finalize_executable(Throne)
+
+# Keep executable names stable for existing installations and their launch tasks.
+if (WIN32 AND MSVC)
+    set(AMNETHRON_STAGE "${CMAKE_SOURCE_DIR}/deployment/windows-amd64")
+    add_custom_command(TARGET Throne POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${AMNETHRON_STAGE}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Throne>" "${AMNETHRON_STAGE}/Throne.exe"
+        VERBATIM)
+endif ()

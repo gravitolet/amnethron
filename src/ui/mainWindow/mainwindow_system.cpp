@@ -3,6 +3,8 @@
 
 #include <QApplication>
 #include <QDesktopServices>
+#include <QCryptographicHash>
+#include <QProcess>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -313,37 +315,6 @@ bool isNewer(const QString &version) {
     return *offered > *current;
 }
 
-// Sections after the running version up to the offered one; a stable release's own section covers its pre-releases.
-QString releaseNotes(const QString &changelog, const QString &target) {
-    const auto current = parseVersion(NKR_VERSION);
-    const auto offered = parseVersion(target);
-    if (!current || !offered) return {};
-    const bool withPreReleases = offered->at(3) != kReleaseStage;
-
-    QStringList sections;
-    QString heading;
-    QStringList body;
-    const auto flush = [&] {
-        const auto version = parseVersion(heading);
-        const auto text = body.join('\n').trimmed();
-        if (!version || text.isEmpty() || *version <= *current || *version > *offered) return;
-        if (version->at(3) != kReleaseStage && !withPreReleases) return;
-        sections << QStringLiteral("#### ") + heading + QStringLiteral("\n\n") + text;
-    };
-    for (auto line : changelog.split('\n')) {
-        if (line.endsWith('\r')) line.chop(1);
-        if (line.startsWith(QLatin1String("#### "))) {
-            flush();
-            heading = line.mid(5).trimmed();
-            body.clear();
-        } else {
-            body << line;
-        }
-    }
-    flush();
-    return sections.join(QStringLiteral("\n\n"));
-}
-
 constexpr auto dashboardDownloadURL = "https://github.com/SagerNet/sing-box-dashboard/archive/refs/heads/gh-pages.zip";
 
 } // namespace
@@ -412,41 +383,15 @@ void MainWindow::OpenDashboard() {
 }
 
 void MainWindow::CheckUpdate() {
-    QString search;
-#ifdef Q_OS_WIN
-#  ifdef Q_PROCESSOR_ARM_64
-    search = "windows-arm64";
-#  elif defined(Q_OS_WIN64)
-    search = "windows64";
-#  else
-    search = "windows32";
-#  endif
-#endif
-#ifdef Q_OS_LINUX
-#  ifdef Q_PROCESSOR_X86_64
-    search = "linux-amd64";
-#  else
-    search = "linux-arm64";
-#  endif
-#endif
-#ifdef Q_OS_MACOS
-#  ifdef Q_PROCESSOR_X86_64
-	search = "macos-amd64";
-#  else
-	search = "macos-arm64";
-#  endif
-#endif
-    if (search.isEmpty()) {
-        runOnUiThread([=,this] {
-            MessageBoxWarning(QObject::tr("Update"), QObject::tr("Not official support platform"));
-        });
-        return;
-    }
-
-    // Releases carry no checksum or signature, so TLS is all that vouches for the download URL and the archive.
+#if !defined(Q_OS_WIN64) || defined(Q_PROCESSOR_ARM_64)
+    runOnUiThread([this] {
+        MessageBoxWarning(QObject::tr("Update"), QObject::tr("Not official support platform"));
+    });
+    return;
+#else
     HttpGetOptions options;
     options.strictTls = true;
-    auto resp = NetworkRequestHelper::HttpGet("https://api.github.com/repos/throneproj/Throne/releases", options);
+    auto resp = NetworkRequestHelper::HttpGet("https://api.github.com/repos/gravitolet/amnethron/releases", options);
     if (!resp.error.isEmpty()) {
         runOnUiThread([=,this] {
             MessageBoxWarning(QObject::tr("Update"), QObject::tr("Requesting update error: %1").arg(resp.error + "\n" + resp.data));
@@ -454,22 +399,37 @@ void MainWindow::CheckUpdate() {
         return;
     }
 
-    QString release_tag, release_download_url, release_url;
+    QString release_tag, release_download_url, release_url, installer, notes;
+    QByteArray digest;
     bool pre_release = false;
-    QJsonArray array = QString2QJsonArray(resp.data);
-    for (const QJsonValue value : array) {
-        QJsonObject release = value.toObject();
+    const auto releases = QString2QJsonArray(resp.data);
+    const QRegularExpression tagPattern(QStringLiteral(R"(^v(\d+\.\d+\.\d+)$)"));
+    const QRegularExpression digestPattern(QStringLiteral("^sha256:[a-fA-F0-9]{64}$"));
+    for (const auto &entry : releases) {
+        const auto release = entry.toObject();
+        if (release["draft"].toBool()) continue;
         if (release["prerelease"].toBool() && !Configs::dataManager->settingsRepo->allow_beta_update) continue;
-        for (const QJsonValue asset : release["assets"].toArray()) {
-            if (asset["name"].toString().contains(search) && asset["name"].toString().section('.', -1) == QString("zip")) {
-                pre_release = release["prerelease"].toBool();
-                release_url = release["html_url"].toString();
-                release_tag = release["tag_name"].toString();
-                release_download_url = asset["browser_download_url"].toString();
-                break;
-            }
+        const auto tag = release["tag_name"].toString();
+        const auto match = tagPattern.match(tag);
+        if (!match.hasMatch() || !isNewer(tag)) continue;
+        const auto name = QStringLiteral("ThroneSetup-%1.exe").arg(match.captured(1));
+        const auto base = QStringLiteral("https://github.com/gravitolet/amnethron/releases/");
+        for (const auto &assetValue : release["assets"].toArray()) {
+            const auto asset = assetValue.toObject();
+            const auto hash = asset["digest"].toString();
+            if (asset["name"].toString() != name || !digestPattern.match(hash).hasMatch()) continue;
+            const auto url = base + "download/" + tag + "/" + name;
+            if (asset["browser_download_url"].toString() != url) continue;
+            installer = name;
+            release_tag = match.captured(1);
+            pre_release = release["prerelease"].toBool();
+            release_url = base + "tag/" + tag;
+            release_download_url = url;
+            notes = release["body"].toString();
+            digest = hash.mid(7).toLatin1().toLower();
+            break;
         }
-        if (!release_download_url.isEmpty()) break;
+        if (!installer.isEmpty()) break;
     }
 
     if (release_download_url.isEmpty() || !isNewer(release_tag)) {
@@ -479,21 +439,10 @@ void MainWindow::CheckUpdate() {
         return;
     }
 
-    options.headers = {{"Accept", "application/vnd.github.raw+json"}};
-    const auto changelog = NetworkRequestHelper::HttpGet(
-        QStringLiteral("https://api.github.com/repos/throneproj/Throne/contents/CHANGELOG.md?ref=") +
-            QString::fromLatin1(QUrl::toPercentEncoding(release_tag)), options);
-    const auto notes = changelog.error.isEmpty() ? releaseNotes(QString::fromUtf8(changelog.data), release_tag) : QString();
-
     runOnUiThread([=,this] {
         const auto headless = Sys::HostPresence::OtherHeadless();
         const bool headlessSameInstall = headless && Sys::HostPresence::SameInstall(*headless, QCoreApplication::applicationDirPath());
-        bool allow_updater = !Configs::dataManager->settingsRepo->flag_use_appdata;
-#ifdef Q_OS_WIN
-        // The elevated helper installs into a folder this Throne cannot write.
-        if (!Sys::CoreElevation::InstallDirWritable() && Sys::CoreElevation::CanGrant()) allow_updater = true;
-#endif
-        allow_updater = allow_updater && !headlessSameInstall;
+        const bool allow_updater = !headlessSameInstall;
         const auto notice = headlessSameInstall
             ? tr("Update is unavailable while a background Throne (PID %1) runs from this installation; stop it first.").arg(headless->pid)
             : QString();
@@ -507,11 +456,15 @@ void MainWindow::CheckUpdate() {
                     });
                     return;
                 }
-                QString errors;
-                if (!release_download_url.isEmpty()) {
-                    auto res = NetworkRequestHelper::DownloadAsset(release_download_url, "Throne.zip", false, true);
-                    if (!res.isEmpty()) {
-                        errors += res;
+                const auto path = QDir(Configs::GetBasePath()).absoluteFilePath(installer);
+                auto errors = NetworkRequestHelper::DownloadAsset(release_download_url, installer, false, true);
+                if (errors.isEmpty()) {
+                    QFile file(path);
+                    QCryptographicHash sha(QCryptographicHash::Sha256);
+                    if (!file.open(QIODevice::ReadOnly) || !sha.addData(&file) || sha.result().toHex() != digest) {
+                        errors = tr("Installer verification failed (SHA-256).");
+                        file.close();
+                        QFile::remove(path);
                     }
                 }
                 mu_download_update.unlock();
@@ -520,7 +473,10 @@ void MainWindow::CheckUpdate() {
                         auto q = QMessageBox::question(nullptr, QObject::tr("Update"),
                                                        QObject::tr("Update is ready, restart to install?"));
                         if (q == QMessageBox::StandardButton::Yes) {
-                            this->exit_reason = ExitReason::RunUpdater;
+                            if (!QProcess::startDetached(path, QStringList{})) {
+                                MessageBoxWarning(tr("Failed to start installer"), path);
+                                return;
+                            }
                             on_menu_exit_triggered();
                         }
                     } else {
@@ -531,4 +487,5 @@ void MainWindow::CheckUpdate() {
         });
         dialog->open();
     });
+#endif
 }

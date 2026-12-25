@@ -22,7 +22,7 @@ DialogAbout::DialogAbout(QWidget *parent) : QDialog(parent) {
     icon->setPixmap(QIcon(QStringLiteral(":/Throne/Throne.png")).pixmap(64));
     icon->setAlignment(Qt::AlignTop);
 
-    auto *title = new QLabel(QStringLiteral("Throne"), this);
+    auto *title = new QLabel(QStringLiteral("AmneThron"), this);
     auto titleFont = title->font();
     titleFont.setBold(true);
     if (titleFont.pointSizeF() > 0) {
@@ -67,9 +67,9 @@ DialogAbout::DialogAbout(QWidget *parent) : QDialog(parent) {
     auto *github = new QPushButton(QStringLiteral("GitHub"), this);
     github->setAutoDefault(false);
     connect(github, &QPushButton::clicked, this, [] {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/throneproj/Throne")));
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/gravitolet/amnethron")));
     });
-    auto *telegram = new QPushButton(QStringLiteral("Telegram"), this);
+    auto *telegram = new QPushButton(QStringLiteral("Telegram · Throne"), this);
     telegram->setAutoDefault(false);
     connect(telegram, &QPushButton::clicked, this, [] {
         QDesktopServices::openUrl(QUrl(QStringLiteral("https://t.me/ThroneProj")));

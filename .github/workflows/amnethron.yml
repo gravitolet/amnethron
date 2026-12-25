@@ -52,3 +52,68 @@ jobs:
           path: deployment/windows-amd64
           if-no-files-found: error
           retention-days: 3
+
+  windows:
+    needs: core
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: win64-core
+          path: deployment/windows-amd64
+      - name: Prepare x64 build
+        shell: pwsh
+        run: |
+          $version = ./script/bump_version.ps1 -Part Patch -NoWrite
+          "INPUT_VERSION=$version" >> $env:GITHUB_ENV
+          $build = Join-Path $env:LOCALAPPDATA 'CodexBuild\AmneThron-win64'
+          New-Item -ItemType Directory -Force -Path $build | Out-Null
+          "BUILD_DIR=$build" >> $env:GITHUB_ENV
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17,18)' -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'VS 2022 not found' }
+          "VSROOT=$vs" >> $env:GITHUB_ENV
+      - uses: actions/cache@v6.1.0
+        id: qt
+        with:
+          key: win64-qt-6.12.1-legacy-86a5e9d-0cc10ca
+          path: |
+            qt.7z
+            openssl.7z
+      - name: Fetch Qt and OpenSSL
+        if: steps.qt.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_6.12.1_legacy/Qt_6.12.1_legacy_x64.7z
+          curl -fsSL --retry 3 -o openssl.7z https://github.com/throneproj/env_windows_legacy/releases/download/latest/openssl_x64.7z
+      - name: Verify dependencies and include the dashboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '86a5e9d773a1eceece79b26d6328d1c9b62d55d62e99442b76ba6e21a7e660a8  qt.7z' | sha256sum -c
+          echo '0cc10ca8bd88a08f1f4275edf8c3f285c5988803e693d4dc8a12a85a9e544412  openssl.7z' | sha256sum -c
+          7z x -y qt.7z
+          7z x -y openssl.7z
+          mkdir -p res/dashboard
+          curl -fsSL --retry 3 https://github.com/SagerNet/sing-box-dashboard/archive/b914f8933c8ed311c4fb6a0618921ebc43bc1155.tar.gz | tar -xz --strip-components=1 -C res/dashboard
+          test -f res/dashboard/index.html
+          curl -fsSL --retry 3 -o "$(cygpath -u "$BUILD_DIR")/srslist.h" https://raw.githubusercontent.com/throneproj/routeprofiles/fe88c6d0ca4aba0d51f546defb7addaab63c4669/srslist.h
+      - name: Build AmneThron
+        shell: cmd
+        run: |
+          call "%VSROOT%\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake -S . -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_PREFIX_PATH=%CD%\Qt\lib\cmake" "-DOPENSSL_ROOT_DIR=%CD%\openssl" "-DINPUT_VERSION=%INPUT_VERSION%" || exit /b 1
+          cmake --build "%BUILD_DIR%" --target Throne --parallel 3 || exit /b 1
+      - name: Verify staging
+        shell: pwsh
+        run: |
+          $dir = Resolve-Path deployment/windows-amd64
+          foreach ($file in 'Throne.exe','ThroneCore.exe','libcronet.dll') {
+            if ((Get-Item (Join-Path $dir $file)).Length -le 0) { throw "$file is missing" }
+          }
+          $vi = (Get-Item "$dir/Throne.exe").VersionInfo
+          if ("$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)" -ne $env:INPUT_VERSION -or $vi.ProductName -ne 'AmneThron') { throw "Invalid product version $vi" }
+          Write-Output "$($vi.ProductName) $env:INPUT_VERSION"

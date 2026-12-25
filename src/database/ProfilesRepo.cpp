@@ -18,7 +18,7 @@ namespace Configs {
         constexpr auto kProfilesRepoUpdateSql = R"(
             UPDATE profiles SET
                 type = ?, name = ?, gid = ?, latency = ?, latency_at = ?, dl_speed = ?, ul_speed = ?, test_country = ?,
-                ip_out = ?, outbound_json = ?, traffic_dl = ?, traffic_up = ?, endpoint_json = ?, service_checks = ?,
+                ip_out = ?, outbound_json = ?, traffic_dl = ?, traffic_up = ?, endpoint_json = ?, service_checks = ?, is_broken = ?,
                 updated_at = strftime('%s', 'now')
             WHERE id = ?
         )";
@@ -39,12 +39,14 @@ namespace Configs {
             stmt.bind(i++, static_cast<int64_t>(row.traffic_up));
             stmt.bind(i++, row.endpoint_json);
             stmt.bind(i++, row.service_checks);
+            stmt.bind(i++, row.is_broken ? 1 : 0);
             stmt.bind(i, row.id);
         }
 
         struct ProfilesRepoColumnRow {
             int id = -1;
             int latency = 0;
+            bool broken = false;
             long long latencyAt = 0;
             std::string ipOut;
             std::string testCountry;
@@ -95,6 +97,8 @@ namespace Configs {
             )
         )");
 
+        if (!profilesColumnExists("is_broken"))
+            db.exec("ALTER TABLE profiles ADD COLUMN is_broken INTEGER NOT NULL DEFAULT 0");
         if (!profilesColumnExists("latency_at"))
             db.exec("ALTER TABLE profiles ADD COLUMN latency_at INTEGER NOT NULL DEFAULT 0");
         if (!profilesColumnExists("endpoint_json"))
@@ -123,6 +127,7 @@ namespace Configs {
         profile->id = json["id"].toInt();
         profile->gid = json["gid"].toInt();
         profile->latency = json["latency"].toInt();
+        profile->is_broken = json["is_broken"].toBool();
         profile->latency_at = json["latency_at"].toVariant().toLongLong();
         profile->dl_speed = json["dl_speed"].toString();
         profile->ul_speed = json["ul_speed"].toString();
@@ -160,8 +165,8 @@ namespace Configs {
         db.exec(R"(
             INSERT INTO profiles
             (id, type, name, gid, latency, latency_at, dl_speed, ul_speed, test_country,
-            ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks, is_broken)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 type = excluded.type, name = excluded.name, gid = excluded.gid,
                 latency = excluded.latency, latency_at = excluded.latency_at,
@@ -169,7 +174,7 @@ namespace Configs {
                 test_country = excluded.test_country, ip_out = excluded.ip_out,
                 outbound_json = excluded.outbound_json,
                 traffic_dl = excluded.traffic_dl, traffic_up = excluded.traffic_up,
-                endpoint_json = excluded.endpoint_json, service_checks = excluded.service_checks,
+                endpoint_json = excluded.endpoint_json, service_checks = excluded.service_checks, is_broken = excluded.is_broken,
                 updated_at = strftime('%s', 'now')
         )",
             id,
@@ -182,11 +187,12 @@ namespace Configs {
             profile->ul_speed.toStdString(),
             profile->test_country.toStdString(),
             profile->ip_out.toStdString(),
-            outboundJson.toStdString(),
+            outboundJsonForStorage(profile->gid, outboundJson).toStdString(),
             static_cast<long long>(profile->traffic_downlink),
             static_cast<long long>(profile->traffic_uplink),
             endpointJson.toStdString(),
-            profile->service_checks.toStdString()
+            profile->service_checks.toStdString(),
+            profile->is_broken ? 1 : 0
         );
     }
 
@@ -202,12 +208,13 @@ namespace Configs {
         row.name = name.toStdString();
         row.gid = gid;
         row.latency = profile->latency;
+        row.is_broken = profile->is_broken;
         row.latency_at = static_cast<long long>(profile->latency_at);
         row.dl_speed = profile->dl_speed.toStdString();
         row.ul_speed = profile->ul_speed.toStdString();
         row.test_country = profile->test_country.toStdString();
         row.ip_out = profile->ip_out.toStdString();
-        row.outbound_json = outboundJson.toStdString();
+        row.outbound_json = outboundJsonForStorage(gid, outboundJson).toStdString();
         row.traffic_dl = static_cast<long long>(profile->traffic_downlink);
         row.traffic_up = static_cast<long long>(profile->traffic_uplink);
         row.endpoint_json = QJsonDocument(profile->endpoint.ToJson()).toJson(QJsonDocument::Compact).toStdString();
@@ -241,7 +248,12 @@ namespace Configs {
         json["test_country"] = QString::fromStdString(stmt.getColumn(8).getText());
         json["ip_out"] = QString::fromStdString(stmt.getColumn(9).getText());
 
-        QString outboundJsonStr = QString::fromStdString(stmt.getColumn(10).getText());
+        const auto outboundJsonStr = outboundJsonFromStorage(QString::fromUtf8(stmt.getColumn(10).getText()));
+        if (outboundJsonStr.startsWith(QLatin1String("enc:"))) {
+            LOG_WARN(QString("Cannot decrypt local profile %1 in this Windows account").arg(json["id"].toInt()));
+            return nullptr;
+        }
+        json["is_broken"] = stmt.getColumn(15).getInt() != 0;
         QJsonDocument outboundDoc = QJsonDocument::fromJson(outboundJsonStr.toUtf8());
         if (!outboundDoc.isNull() && outboundDoc.isObject()) {
             json["outbound"] = outboundDoc.object();
@@ -261,7 +273,7 @@ namespace Configs {
     std::shared_ptr<Profile> ProfilesRepo::loadFromDatabase(int id) const {
         auto query = db.query(R"(
             SELECT id, type, name, gid, latency, latency_at, dl_speed, ul_speed, test_country,
-                   ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks
+                   ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks, is_broken
             FROM profiles WHERE id = ?
         )", id);
         if (!query || !query->executeStep()) {
@@ -410,13 +422,13 @@ namespace Configs {
             idList += QString::number(chunkIds[i]);
         }
         std::string sql = "SELECT id, type, name, gid, latency, latency_at, dl_speed, ul_speed, test_country, "
-                         "ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks FROM profiles WHERE id IN (" +
+                         "ip_out, outbound_json, traffic_dl, traffic_up, endpoint_json, service_checks, is_broken FROM profiles WHERE id IN (" +
                          idList.toStdString() + ") ORDER BY id";
         auto query = db.query(sql);
         if (!query) return result;
         while (query->executeStep()) {
             auto profile = profileFromRow(*query);
-            result[profile->id] = std::move(profile);
+            if (profile) result[profile->id] = std::move(profile);
         }
         return result;
     }
@@ -638,10 +650,13 @@ namespace Configs {
 
     QList<int> ProfilesRepo::GetProfileIdsByTypeContaining(const QString& type, const QString& needle) const {
         QList<int> ids;
-        auto query = db.query("SELECT id FROM profiles WHERE type = ? AND instr(lower(outbound_json), ?) > 0 ORDER BY id",
-                              type.toStdString(), needle.toLower().toStdString());
+        // A SQL substring search misses locally protected outbounds.
+        auto query = db.query("SELECT id, outbound_json FROM profiles WHERE type = ? ORDER BY id", type.toStdString());
         if (query) {
-            while (query->executeStep()) ids.append(query->getColumn(0).getInt());
+            while (query->executeStep()) {
+                const auto json = outboundJsonFromStorage(QString::fromUtf8(query->getColumn(1).getText()));
+                if (json.contains(needle, Qt::CaseInsensitive)) ids.append(query->getColumn(0).getInt());
+            }
         }
         return ids;
     }
@@ -757,6 +772,7 @@ namespace Configs {
             ProfilesRepoColumnRow row;
             row.id = p->id;
             row.latency = p->latency;
+            row.broken = p->is_broken;
             row.latencyAt = static_cast<long long>(p->latency_at);
             if (columns.testFlag(ProfileColumn::ExitIp)) {
                 row.ipOut = p->ip_out.toStdString();
@@ -771,20 +787,23 @@ namespace Configs {
         }
         if (rows.empty() || !columns) return;
 
+        const bool saveBroken = columns.testFlag(ProfileColumn::Latency) || columns.testFlag(ProfileColumn::Speed);
         std::string sql = "UPDATE profiles SET ";
+        if (saveBroken) sql += "is_broken = ?, ";
         if (columns.testFlag(ProfileColumn::Latency)) sql += "latency = ?, latency_at = ?, ";
         if (columns.testFlag(ProfileColumn::ExitIp)) sql += "ip_out = ?, test_country = ?, ";
         if (columns.testFlag(ProfileColumn::Speed)) sql += "dl_speed = ?, ul_speed = ?, ";
         if (columns.testFlag(ProfileColumn::ServiceChecks)) sql += "service_checks = ?, ";
         sql += "updated_at = strftime('%s', 'now') WHERE id = ?";
 
-        writer.start([this, rows = std::move(rows), sql = std::move(sql), columns, held = profiles] {
+        writer.start([this, rows = std::move(rows), sql = std::move(sql), columns, saveBroken, held = profiles] {
             int written = 0;
             const bool ok = db.transaction("ProfilesRepo::SaveColumns", [&] {
                 const auto stmt = db.queryThrow(sql);
                 for (const auto& row : rows) {
                     stmt->reset();
                     int i = 1;
+                    if (saveBroken) stmt->bind(i++, row.broken ? 1 : 0);
                     if (columns.testFlag(ProfileColumn::Latency)) {
                         stmt->bind(i++, row.latency);
                         stmt->bind(i++, static_cast<int64_t>(row.latencyAt));

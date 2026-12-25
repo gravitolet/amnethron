@@ -53,6 +53,7 @@ namespace Configs {
         int latency = 0;
         // Unix seconds when `latency` was measured; 0 = never.
         qint64 latency_at = 0;
+        bool is_broken = false;
         QString dl_speed;
         QString ul_speed;
         QString test_country;

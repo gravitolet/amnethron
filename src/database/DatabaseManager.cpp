@@ -140,6 +140,7 @@ namespace Configs {
         ipListsRepo = std::make_unique<IpListsRepo>(scanDb);
         ipScansRepo = std::make_unique<IpScansRepo>(scanDb);
         ipScansRepo->NormalizeInterrupted();
+        profilesRepo->NormalizeLocalProfileStorageEncryption();
     }
 
     void DatabaseManager::applyMigrations() {

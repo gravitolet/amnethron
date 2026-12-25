@@ -88,3 +88,5 @@ out
 srslist.h
 .claude
 .qtcreator
+.tools/
+.qt/

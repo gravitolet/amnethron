@@ -51,6 +51,12 @@ namespace Configs
         const QFileInfo file(QCoreApplication::applicationDirPath() + "/../Resources/rule-sets/" + name);
 #else
         const QFileInfo file(QCoreApplication::applicationDirPath() + "/rule-sets/" + name);
+#ifdef Q_OS_WIN
+        if (!file.isFile() && !name.contains('/') && !name.contains('\\')) {
+            const QFileInfo fallback(QCoreApplication::applicationDirPath() + "/rulesets/" + name);
+            if (fallback.isFile()) return fallback.absoluteFilePath();
+        }
+#endif
 #endif
         return file.isFile() ? file.absoluteFilePath() : QString();
     }
