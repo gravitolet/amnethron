@@ -6,6 +6,7 @@ Part of the `build-throne-win64` skill. Level: project.
 
 These problems were already hit while making the installer reproducible:
 
+- Inno Setup pads PE product and version strings with trailing spaces. Comparing `ProductName` directly rejected a valid AmneThron 0.1.19 installer. Use `TrimEnd()` on those strings, compare the full name and text version, and check the three fixed numeric version fields as well.
 - After the Throne import, the old installer wrapper still looked for NSIS and its deleted .nsi file. Both entry points now pass the same version to CMake and Inno Setup 6. Use `script/package_windows.ps1` on the tested staging files, then verify the product and numeric version on the resulting EXE.
 - A portable pre-build can legitimately show the old Windows resource value such as `0.1.8.0`; do not mistake it for the requested release. For a patch release from `VERSION.txt` `0.1.8`, run the installer workflow and require `VERSION.txt`, `NKR_VERSION`, the installer filename, and the GitHub tag to resolve to `0.1.9` before publishing.
 - Do not use repo-local `build-local`; it is intentionally not part of the workflow. Use `%LOCALAPPDATA%\CodexBuild\AmneThron-win64`.
