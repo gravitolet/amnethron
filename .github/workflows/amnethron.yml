@@ -1,0 +1,54 @@
+name: AmneThron Windows x64
+on:
+  push:
+    branches: [integration/throne-59ce930]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amnethron-win64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DEST: ${{ github.workspace }}/deployment/windows-amd64
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6.1.0
+        id: core
+        with:
+          path: deployment/windows-amd64
+          key: win64-core-go1.27.5-${{ hashFiles('script/build_go.sh', 'core/**') }}
+      - uses: actions/setup-go@v7.0.0
+        if: steps.core.outputs.cache-hit != 'true'
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: core/go.sum
+      - name: Build ThroneCore
+        if: steps.core.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/protoc.zip" https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-x86_64.zip
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          export PATH="$RUNNER_TEMP/protoc/bin:$PATH"
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+          GOOS=windows GOARCH=amd64 NO_UPDATER=1 bash ./script/build_go.sh
+      - name: Check core files
+        run: |
+          test -s "$DEST/ThroneCore.exe"
+          test -s "$DEST/libcronet.dll"
+          sha256sum "$DEST/ThroneCore.exe" "$DEST/libcronet.dll"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: win64-core
+          path: deployment/windows-amd64
+          if-no-files-found: error
+          retention-days: 3
