@@ -2,6 +2,7 @@ name: AmneThron Windows x64
 on:
   push:
     branches: ['release/amnethron-*']
+    paths-ignore: ['VERSION.txt', '**/*.md']
   workflow_dispatch:
 
 permissions:
@@ -173,3 +174,70 @@ jobs:
             deployment/windows-amd64/libcronet.dll
           if-no-files-found: error
           retention-days: 3
+
+  installer:
+    needs: [windows, rules, test-client]
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: win64-runtime
+          path: deployment/windows-amd64
+      - uses: actions/download-artifact@v8
+        with:
+          name: win64-rules
+          path: deployment/windows-amd64
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-client
+          path: ${{ runner.temp }}/test-client
+      - name: Verify profiles, GUI, core and vpn:// import
+        shell: pwsh
+        run: |
+          $version = ./script/bump_version.ps1 -Part Patch -NoWrite
+          "INPUT_VERSION=$version" >> $env:GITHUB_ENV
+          $env:THRONECTL = Join-Path $env:RUNNER_TEMP 'test-client\thronectl.exe'
+          ./script/test_windows_runtime.ps1 -Phase Stage -Version $version
+      - name: Package AmneThron with Inno Setup
+        shell: pwsh
+        run: ./script/package_windows.ps1 -Version $env:INPUT_VERSION
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: installer
+          path: deployment/installer/ThroneSetup-${{ env.INPUT_VERSION }}.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  upgrade:
+    needs: installer
+    runs-on: windows-2022
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [CurrentUser, AllUsers]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: win64-runtime
+          path: deployment/windows-amd64
+      - uses: actions/download-artifact@v8
+        with:
+          name: win64-rules
+          path: deployment/windows-amd64
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
+          path: deployment/installer
+      - name: Upgrade from 0.1.18 and reopen the migrated profiles
+        shell: pwsh
+        run: |
+          $version = ./script/bump_version.ps1 -Part Patch -NoWrite
+          ./script/test_windows_runtime.ps1 -Phase ${{ matrix.scope }} -Version $version

@@ -30,12 +30,12 @@ Useful options:
 
 ## ThroneCore from source
 
-`core/` is upstream Throne's core taken verbatim from a release tag (currently
-`1.3.2`: sing-box 1.14.1 via throneproj forks, AmneziaWG v3 in the
-`throneproj/wireguard-go` replace). Keep it verbatim: to sync, run
-`git checkout <tag> -- core` and port only the C++ client changes that the new
-`core/gen/libcore.proto` requires (`cmake/myproto.cmake` generates the C++ side
-with spb from the same file).
+`core/` follows the imported Throne revision. Verify it with
+`git diff <upstream-commit> -- core/`. Merge the upstream history and keep the
+matching `core/gen/libcore.proto` for both languages. The Windows workflow
+builds the Go core with `script/build_go.sh` and generates C++ with spb.
+Check the Go version in `.github/workflows/amnethron.yml`, module replacements in
+`core/go.mod` and Windows tags and linker flags in `script/build_go.sh`.
 
 ```powershell
 # Builds into %LOCALAPPDATA%\CodexBuild\ThroneCore-win64 with .tools\go, protoc and gobin.

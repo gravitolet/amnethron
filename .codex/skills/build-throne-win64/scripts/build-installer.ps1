@@ -2,9 +2,10 @@ param(
     [string]$RepoRoot = 'D:\Projects\Git\AmneThron',
     [string]$BuildDir = (Join-Path $env:LOCALAPPDATA 'CodexBuild\AmneThron-win64'),
     [string]$Configuration = 'RelWithDebInfo',
-    [ValidateSet('Major', 'Minor', 'Patch', 'Build')]
+    [ValidateSet('Major', 'Minor', 'Patch')]
     [string]$Increment = 'Patch',
-    [string]$MakensisPath = '',
+    [string]$IsccPath = '',
+    [string]$VsRoot = '',
     [switch]$Clean,
     [switch]$StopExisting
 )
@@ -23,9 +24,8 @@ $params = @{
     Increment = $Increment
 }
 
-if ($MakensisPath) {
-    $params.MakensisPath = $MakensisPath
-}
+if ($IsccPath) { $params.IsccPath = $IsccPath }
+if ($VsRoot) { $params.VsRoot = $VsRoot }
 if ($Clean) {
     $params.Clean = $true
 }

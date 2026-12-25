@@ -15,9 +15,22 @@ if ($info.ProductName -ne 'AmneThron' -or "$($info.FileMajorPart).$($info.FileMi
 }
 $major, $minor, $patch = $Version.Split('.')
 if (!$IsccPath) { $IsccPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-if (!(Test-Path -LiteralPath $IsccPath)) { $IsccPath = (Get-Command ISCC.exe).Source }
-& $IsccPath '/Q' "/DAppVersion=$Version" "/DAppVersionMajor=$major" "/DAppVersionMinor=$minor" "/DAppVersionPatch=$patch" (Join-Path $root 'script\windows_installer.iss')
-if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
-$output = Get-Item -LiteralPath (Join-Path $root "deployment\installer\ThroneSetup-$Version.exe")
-if ($output.Length -le 0) { throw 'Empty installer' }
-Get-FileHash -LiteralPath $output.FullName -Algorithm SHA256 | Format-List
+if (!(Test-Path -LiteralPath $IsccPath -PathType Leaf)) { $IsccPath = (Get-Command ISCC.exe).Source }
+$outDir = Join-Path $root 'deployment\installer'
+New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+$oldPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    & $IsccPath '/Q' "/O$outDir" "/DAppVersion=$Version" "/DAppVersionMajor=$major" "/DAppVersionMinor=$minor" "/DAppVersionPatch=$patch" (Join-Path $root 'script\windows_installer.iss')
+    $exitCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $oldPreference
+}
+if ($exitCode -ne 0) { throw "Inno Setup failed with exit code $exitCode" }
+$output = Get-Item -LiteralPath (Join-Path $outDir "ThroneSetup-$Version.exe")
+$info = $output.VersionInfo
+if ($output.Length -le 0 -or $info.ProductName -ne 'AmneThron' -or "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)" -ne $Version) {
+    throw "Installer does not match AmneThron $Version"
+}
+$hash = (Get-FileHash -LiteralPath $output.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Output "$($output.Name) SHA256=$hash bytes=$($output.Length)"

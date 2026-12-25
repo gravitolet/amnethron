@@ -2,6 +2,7 @@ param(
     [string]$RepoRoot = 'D:\Projects\Git\AmneThron',
     [string]$BuildDir = (Join-Path $env:LOCALAPPDATA 'CodexBuild\AmneThron-win64'),
     [string]$Configuration = 'RelWithDebInfo',
+    [string]$Version = '',
     [int]$Parallel = 4,
     # Visual Studio / Build Tools root: cmake, Ninja and VsDevCmd are taken from it.
     [string]$VsRoot = 'C:\Program Files\Microsoft Visual Studio\2022\Community',
@@ -20,7 +21,7 @@ function Stop-StagedThrone {
 
     foreach ($name in 'Throne', 'ThroneCore') {
         Get-Process $name -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -like "$StageDir*" } |
+            Where-Object { $_.Path -eq (Join-Path $StageDir "$name.exe") } |
             Stop-Process -Force
     }
 }
@@ -61,16 +62,24 @@ con.close()
 }
 
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+if (!$Version) { $Version = (Get-Content -LiteralPath (Join-Path $RepoRoot 'VERSION.txt') -Raw).Trim() }
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $Version" }
+$expectedBuild = Join-Path $env:LOCALAPPDATA 'CodexBuild\AmneThron-win64'
+if ([IO.Path]::GetFullPath($BuildDir).TrimEnd('\') -ne $expectedBuild) {
+    throw "Use the out-of-tree build directory $expectedBuild"
+}
 $StageDir = Join-Path $RepoRoot 'deployment\windows-amd64'
 $StageExe = Join-Path $StageDir 'Throne.exe'
 $StageCore = Join-Path $StageDir 'ThroneCore.exe'
 $DbPath = Join-Path $StageDir 'config\throne.db'
 $QtCMakePrefix = Join-Path $RepoRoot '.qt\6.10.1\msvc2022_64\lib\cmake'
 $OpenSslRoot = Join-Path $RepoRoot '.tools\openssl-x64\openssl'
+if (Test-Path -LiteralPath "$RepoRoot\Qt\lib\cmake\Qt6") { $QtCMakePrefix = "$RepoRoot\Qt\lib\cmake" }
+if (Test-Path -LiteralPath "$RepoRoot\openssl\lib\libssl.lib") { $OpenSslRoot = "$RepoRoot\openssl" }
 $OpenSslInclude = Join-Path $OpenSslRoot 'include'
 $OpenSslCryptoLib = Join-Path $OpenSslRoot 'lib\libcrypto.lib'
 $OpenSslSslLib = Join-Path $OpenSslRoot 'lib\libssl.lib'
-$SrsListUrl = 'https://raw.githubusercontent.com/throneproj/routeprofiles/rule-set/srslist.h'
+$SrsListUrl = 'https://raw.githubusercontent.com/throneproj/routeprofiles/fe88c6d0ca4aba0d51f546defb7addaab63c4669/srslist.h'
 $SrsListPath = Join-Path $BuildDir 'srslist.h'
 $SrsListTempPath = Join-Path $BuildDir 'srslist.h.tmp'
 
@@ -102,7 +111,7 @@ if ($StopExisting) {
 
 if ($Clean -and (Test-Path -LiteralPath $BuildDir)) {
     $resolvedBuild = (Resolve-Path -LiteralPath $BuildDir).Path
-    if ($resolvedBuild -notlike (Join-Path $env:LOCALAPPDATA 'CodexBuild*')) {
+    if ($resolvedBuild -ne $expectedBuild -or (Get-Item -LiteralPath $resolvedBuild).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
         throw "Refusing to clean unexpected build directory: $resolvedBuild"
     }
     Remove-Item -LiteralPath $resolvedBuild -Recurse -Force
@@ -134,7 +143,7 @@ if ($curlExitCode -ne 0 -or -not (Test-Path -LiteralPath $SrsListTempPath)) {
     }
 }
 
-$buildCmd = "call `"$vsDevCmd`" -arch=x64 -host_arch=x64 && `"$cmake`" -G `"Ninja`" -S `"$RepoRoot`" -B `"$BuildDir`" -DCMAKE_BUILD_TYPE=$Configuration -DCMAKE_PREFIX_PATH=`"$QtCMakePrefix`" -DOPENSSL_ROOT_DIR=`"$OpenSslRoot`" -DOPENSSL_INCLUDE_DIR=`"$OpenSslInclude`" -DOPENSSL_CRYPTO_LIBRARY=`"$OpenSslCryptoLib`" -DOPENSSL_SSL_LIBRARY=`"$OpenSslSslLib`" && `"$cmake`" --build `"$BuildDir`" --target Throne --parallel $Parallel"
+$buildCmd = "call `"$vsDevCmd`" -arch=x64 -host_arch=x64 && `"$cmake`" -G `"Ninja`" -S `"$RepoRoot`" -B `"$BuildDir`" -DINPUT_VERSION=$Version -DCMAKE_BUILD_TYPE=$Configuration -DCMAKE_PREFIX_PATH=`"$QtCMakePrefix`" -DOPENSSL_ROOT_DIR=`"$OpenSslRoot`" -DOPENSSL_INCLUDE_DIR=`"$OpenSslInclude`" -DOPENSSL_CRYPTO_LIBRARY=`"$OpenSslCryptoLib`" -DOPENSSL_SSL_LIBRARY=`"$OpenSslSslLib`" && `"$cmake`" --build `"$BuildDir`" --target Throne --parallel $Parallel"
 Push-Location $RepoRoot
 try {
     $oldErrorActionPreference = $ErrorActionPreference
@@ -150,17 +159,13 @@ try {
     Pop-Location
 }
 
-$versionText = (Get-Content -LiteralPath (Join-Path $RepoRoot 'VERSION.txt') -Raw).Trim()
 $fileVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($StageExe)
-$numericReleaseVersion = ($versionText -split '[-+]')[0]
-$releaseParts = $numericReleaseVersion.Split('.')
-$expectedResourceVersion = if ($releaseParts.Count -eq 3) { "$numericReleaseVersion.0" } else { $numericReleaseVersion }
-if ($fileVersion.FileVersion -ne $expectedResourceVersion) {
-    throw "Throne.exe Windows resource version '$($fileVersion.FileVersion)' does not encode release '$versionText'."
+if ($fileVersion.ProductName -ne 'AmneThron' -or "$($fileVersion.FileMajorPart).$($fileVersion.FileMinorPart).$($fileVersion.FileBuildPart)" -ne $Version) {
+    throw "Throne.exe Windows resource version '$($fileVersion.FileVersion)' does not encode AmneThron '$Version'."
 }
 
 Write-Output "Built: $StageExe"
-Write-Output "ReleaseVersion: $versionText"
+Write-Output "ReleaseVersion: $Version"
 Write-Output "Core: $StageCore"
 
 if ($Run) {

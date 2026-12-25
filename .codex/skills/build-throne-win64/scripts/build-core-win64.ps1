@@ -31,7 +31,7 @@ $env:CGO_ENABLED = '0'
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
 
-$Tags = 'with_clash_api,with_gvisor,with_quic,with_wireguard,with_utls,with_dhcp,with_tailscale,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0,with_purego,with_naive_outbound'
+$Tags = 'with_clash_api,with_quic,with_wireguard,with_utls,with_dhcp,with_tailscale,with_openvpn,with_openconnect,with_ikev2,with_sstp,badlinkname,tfogo_checklinkname0,with_purego,with_naive_outbound'
 $CronetLib = 'github.com/sagernet/cronet-go/lib/windows_amd64'
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
@@ -58,7 +58,7 @@ try {
     Invoke-Native $GoExe @('mod', 'download', $CronetLib)
     $cronetDir = (Invoke-Native $GoExe @('list', '-m', '-f', '{{.Dir}}', $CronetLib)).Trim()
     $singBoxVersion = (Invoke-Native $GoExe @('list', '-m', '-f', '{{.Version}}', 'github.com/sagernet/sing-box')).Trim()
-    $ldflags = "-w -s -X 'github.com/sagernet/sing-box/constant.Version=$singBoxVersion' -X 'internal/godebug.defaultGODEBUG=multipathtcp=0' -checklinkname=0"
+    $ldflags = "-w -s -X 'github.com/sagernet/sing-box/constant.Version=$singBoxVersion' -X 'runtime.godebugDefault=multipathtcp=0,tlsdemote256ecc=0' -checklinkname=0"
     $exe = Join-Path $OutDir 'ThroneCore.exe'
     Invoke-Native $GoExe @('build', '-o', $exe, '-trimpath', '-ldflags', $ldflags, '-tags', $Tags)
 } finally {

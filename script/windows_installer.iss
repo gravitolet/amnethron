@@ -173,6 +173,14 @@ begin
     else
       RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyKey(LegacyUninstall));
     DeleteFile(ExpandConstant('{app}\uninstall.exe'));
+    DeleteFile(ExpandConstant('{app}\updater.exe'));
+    if LegacyValue('Throne', 'InstallPath', Dir) and SameAsApp(Dir) then
+    begin
+      if IsAdminInstallMode then
+        RegDeleteValue(HKEY_LOCAL_MACHINE, LegacyKey('Throne'), 'InstallPath')
+      else
+        RegDeleteValue(HKEY_CURRENT_USER, LegacyKey('Throne'), 'InstallPath');
+    end;
     DeleteFile(ExpandConstant('{autodesktop}\Throne.lnk'));
     DeleteFile(ExpandConstant('{autoprograms}\Throne\Throne.lnk'));
     RemoveDir(ExpandConstant('{autoprograms}\Throne'));

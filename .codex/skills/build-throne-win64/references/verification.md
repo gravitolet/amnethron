@@ -14,7 +14,14 @@ After a build, check:
 - The release body contains the version description and SHA-256, and its `ThroneSetup-<version>.exe` asset hash matches the local installer.
 - Installer archive contains `rulesets\geoip-ru.srs`, `rulesets\geosite-ru.srs`, `rulesets\geosite-category-ru.srs`, and `rulesets\geosite-ru-available-only-inside.srs`.
 
-Verify installer contents with 7-Zip when available:
+Use the isolated runner jobs in `.github/workflows/amnethron.yml` for Inno Setup.
+They compare the staged and installed binaries, required Russian rule sets and
+preset, check the catalog, and start each installed copy without a data override.
+The synthetic 0.1.18 database is encrypted by the old application before upgrade.
+The new GUI must reuse the same database and decrypt it on reopen. Run these
+tests only in the disposable hosted Windows environment.
+
+For historical NSIS installers, 7-Zip can list the contents:
 
 ```powershell
 $seven = 'C:\Program Files\7-Zip\7z.exe'
@@ -31,7 +38,7 @@ $required = @('geoip-ru.srs','geosite-ru.srs','geosite-category-ru.srs','geosite
 }
 ```
 
-Expected current shape: `TotalSrs` is about `2121`, `GeoipSrs` is about `278`, and `RequiredRuFiles` must be `4`.
+The catalog size varies. `RequiredRuFiles` must be `4`.
 
 For runtime verification without TUN/system proxy:
 

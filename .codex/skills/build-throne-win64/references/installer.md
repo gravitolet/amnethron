@@ -4,7 +4,17 @@ Part of the `build-throne-win64` skill. Level: project.
 
 ## Installer
 
-Build the Windows x64 installer only after the staged app build is healthy:
+For a requested release, push the source to a `release/amnethron-*` branch.
+`.github/workflows/amnethron.yml` builds the next patch version, runs the desktop and
+import checks on an isolated Windows runner, packages with Inno Setup, then tests
+both install scopes against 0.1.18. The test client stays outside the installer.
+Wait for all jobs. Download the `installer` artifact from that exact run, verify
+its ZIP digest, and compare the executable against the SHA-256 in the packaging log.
+Place the verified EXE in `deployment/installer`. Only then update `VERSION.txt`
+to the tested version and fast-forward `dev` after checking both remotes.
+
+For a dedicated Windows test machine with Qt, OpenSSL, Python, the matching
+staged core and Inno Setup 6, the local alternative is:
 
 ```powershell
 & "D:\Projects\Git\AmneThron\.codex\skills\build-throne-win64\scripts\build-installer.ps1" -StopExisting
@@ -22,15 +32,15 @@ Useful options:
 
 The installer script:
 
-- Reads the current three-part release version from `VERSION.txt`, computes the next version without writing it, and passes that next version to CMake and NSIS. For example, with `VERSION.txt` at `0.1.8`, a patch build must compile and package release `0.1.9`.
+- Computes the next three-part version from `VERSION.txt` without writing it and passes it to CMake and Inno Setup. Use `-IsccPath` for a custom compiler location and `-VsRoot` for Build Tools.
 - Builds target `Throne` with VS 2022 x64/Ninja into `%LOCALAPPDATA%\CodexBuild\AmneThron-win64`.
 - Downloads upstream `srslist.h` into the build directory before CMake, matching Throne CI.
 - Packages only `deployment\windows-amd64` for Win10/Win11 x64.
 - Includes `deployment\windows-amd64\rulesets\*.srs` in the installer as local fallback geoip/geosite assets for first launch or blocked update attempts.
-- Outputs `deployment\installer\ThroneSetup-<version>.exe` and removes unversioned `ThroneSetup.exe`.
-- Writes the next version to `VERSION.txt` only after the final versioned installer exists and is non-empty. A failed compile, `makensis` run, or final artifact copy must leave `VERSION.txt` unchanged.
+- Uses `script/fetch_windows_rulesets.py` for offline rules and routing presets, then `script/package_windows.ps1` for `deployment\installer\ThroneSetup-<version>.exe`.
+- Writes the next version to `VERSION.txt` only after verifying the file size, product name and version of the installer.
 
-After a successful build, always publish the installer and its Russian release description to `gravitolet/amnethron` GitHub Releases, and copy the installer `ThroneSetup-<version>.exe` to the Yandex Disk folder `D:\YandexDisk\Install\Net\vpn\AmneThron` (owner's request 2026-10-18; verify size/hash of the copy). The release description lives in GitHub only.
+After a successful build, publish the installer and Russian release notes to `gravitolet/amnethron` GitHub Releases. Copy `ThroneSetup-<version>.exe` to the existing Yandex Disk folder `D:\Yandex.Disk\Install\Net\vpn\AmneThron` and verify the size and hash of the copy. The release description lives in GitHub only.
 
 1. Verify the installer and staged runtime.
 2. Commit `VERSION.txt` and all matching source/build-script changes, then push the commit to `origin` so the release tag points to the exact source used for the binary.
@@ -58,5 +68,5 @@ Keep these constraints intact when editing installer/build code:
 - The installer is currently Win10/Win11 x64 only and packages `deployment\windows-amd64`. Do not restore `windowslegacy-*` or `windows-arm64` packaging unless those staging directories are rebuilt and verified.
 - The installer must include local rule-set fallback files from `deployment\windows-amd64\rulesets\*.srs`. This is required because first launch may not be able to download geo assets through direct/chernetinternet routing.
 - At minimum, verify these files are inside the installer archive: `rulesets\geoip-ru.srs`, `rulesets\geosite-ru.srs`, `rulesets\geosite-category-ru.srs`, and `rulesets\geosite-ru-available-only-inside.srs`.
-- Do not rely on repo-root relative paths in NSIS. Pass/use `PROJECT_ROOT` so icons, deployment files, plugins, and output paths resolve correctly regardless of the process working directory.
-- Keep the uninstaller behavior that removes `$INSTDIR`; this also removes installed fallback `rulesets`.
+- Keep the Inno Setup AppId stable. Use the legacy 0.1.x registration only in the selected installation scope. Leave original Throne installations alone.
+- Never recursively remove the install directory. Inno Setup tracks packaged files. Removing user data is a separate explicit choice at uninstall.
