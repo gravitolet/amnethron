@@ -78,6 +78,9 @@ namespace Configs {
 
     void GroupsRepo::createTables() const {
         const auto added = groupsRepoTable().create(db);
+        // 0.1.18 used zero for download x upload. In the split columns zero means latency.
+        if (added.contains("type_sort_by") && !added.contains("auto_switch_profiles_json"))
+            db.execThrow("UPDATE groups SET test_sort_by = ? WHERE test_sort_by = 0", static_cast<int>(testBy::speedProduct));
         // An explicit empty selection must survive an upgrade or a restart.
         if (added.contains("auto_switch_profiles_json"))
             db.execThrow("UPDATE groups SET auto_switch_profiles_json = profiles_json");

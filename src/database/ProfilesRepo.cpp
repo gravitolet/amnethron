@@ -1,6 +1,7 @@
 #include "include/database/ProfilesRepo.h"
 #include <QSemaphore>
 #include <map>
+#include <stdexcept>
 
 #include "include/database/EntityTable.h"
 #include "include/database/GroupsRepo.h"

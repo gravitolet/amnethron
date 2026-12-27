@@ -988,12 +988,6 @@ namespace Configs {
             return rule;
         }
 
-        std::shared_ptr<RouteRule> makeSimpleRule(ruleType type, int outboundID) {
-            auto rule = makeRouteRule(ruleTypeToString(type), "route", outboundID);
-            rule->type = type;
-            return rule;
-        }
-
         // Rules every built-in profile starts with.
         void addBaseRules(RouteProfile& chain) {
             auto rejectIPv6 = makeRouteRule("Reject IP V6", "reject");
@@ -1016,7 +1010,7 @@ namespace Configs {
         privateRule->ip_is_private = true;
         chain->Rules << privateRule;
 
-        auto simpleProxy = makeSimpleRule(simpleAddressProxy, proxyID);
+        auto simpleProxy = NewSimpleRule(simpleAddressProxy);
         simpleProxy->domain_suffix = {"justhost.ru"};
         chain->Rules << simpleProxy;
 
@@ -1034,7 +1028,7 @@ namespace Configs {
         ruRule->rule_set = {"geoip-ru", "geosite-ru", "geosite-category-ru", "geosite-ru-available-only-inside"};
         chain->Rules << ruRule;
 
-        auto simpleBypass = makeSimpleRule(simpleAddressBypass, directID);
+        auto simpleBypass = NewSimpleRule(simpleAddressBypass);
         simpleBypass->domain = {"cardlink.link"};
         simpleBypass->domain_suffix = {"yandex.net", "yastatic.net", "mycdn.me", "userapi.com", "vkvideo.ru", "vkvideo.net"};
         simpleBypass->rule_set = {"geosite-yandex", "geosite-kinopoisk", "geosite-vk", "geosite-rutube", "geosite-okko",

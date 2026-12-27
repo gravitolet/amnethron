@@ -1190,7 +1190,8 @@ namespace Engine {
                 }
             }});
         }
-        testRunnerApply(observer_, std::move(updates), Configs::ProfileColumn::Speed);
+        // A successful transfer can clear the stored failed/stalled latency, too.
+        testRunnerApply(observer_, std::move(updates), Configs::ProfileColumn::Speed | Configs::ProfileColumn::Latency);
         restorePolledSpeeds();
     }
 
