@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Stage', 'CurrentUser', 'AllUsers')][string]$Phase,
+    [ValidateSet('0.1.18','0.1.19')][string]$Previous = '0.1.19',
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version
 )
 $ErrorActionPreference = 'Stop'
@@ -62,34 +63,45 @@ if ($Phase -eq 'Stage') {
     return
 }
 
-$legacy = Join-Path $env:RUNNER_TEMP 'ThroneSetup-0.1.18.exe'
-curl.exe -fsSL --retry 3 --max-time 120 -o $legacy 'https://github.com/gravitolet/amnethron/releases/download/v0.1.18/ThroneSetup-0.1.18.exe'
-if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $legacy).Hash -ne '041c4d95a205d7c101474eb7920b0d595eb242ffa475f97508684d32caa89cf2') {
-    throw 'Unexpected 0.1.18 installer'
+$digests = @{
+    '0.1.18' = '041c4d95a205d7c101474eb7920b0d595eb242ffa475f97508684d32caa89cf2'
+    '0.1.19' = 'a828d2f59efe7c781a3f227e3d3820ade038cb17ff6e863d1a4f428c8e2d42a0'
 }
-$data = Join-Path $env:LOCALAPPDATA 'Throne'
+$legacy = Join-Path $env:RUNNER_TEMP "ThroneSetup-$Previous.exe"
+curl.exe -fsSL --retry 3 --max-time 120 -o $legacy "https://github.com/gravitolet/amnethron/releases/download/v$Previous/ThroneSetup-$Previous.exe"
+if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $legacy).Hash -ne $digests[$Previous]) {
+    throw "Unexpected $Previous installer"
+}
+$nsis = $Previous -eq '0.1.18'
+$name = if ($nsis) { 'Throne' } else { 'AmneThron' }
+$data = Join-Path $env:LOCALAPPDATA $name
 $app = $data
 $registry = 'HKCU:\Software'
 $oldRegistry = $registry
-$oldOptions = @('/S')
+$oldOptions = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/$Phase")
+if ($nsis) { $oldOptions = @('/S') }
 if ($Phase -eq 'AllUsers') {
-    $app = Join-Path $env:ProgramFiles 'Throne'
+    $app = Join-Path $env:ProgramFiles $name
+    $data = Join-Path $env:LOCALAPPDATA 'Throne'
     $registry = 'HKLM:\Software'
-    $oldRegistry = "$registry\WOW6432Node"
-    # Reproduce the path passed between the two halves of the old NSIS all-users wizard.
-    New-Item -Path 'HKCU:\Software\Throne' -Force | Out-Null
-    Set-ItemProperty -LiteralPath 'HKCU:\Software\Throne' -Name TempSetupPath -Value $app
-    $oldOptions += '/ELEVATED'
+    if ($nsis) {
+        $oldRegistry = "$registry\WOW6432Node"
+        # Reproduce the handoff between the two halves of the old NSIS wizard.
+        New-Item -Path 'HKCU:\Software\Throne' -Force | Out-Null
+        Set-ItemProperty -LiteralPath 'HKCU:\Software\Throne' -Name TempSetupPath -Value $app
+        $oldOptions += '/ELEVATED'
+    }
 }
 if ((Test-Path -LiteralPath "$app\Throne.exe") -or (Test-Path -LiteralPath "$data\config\throne.db")) {
     throw 'Unexpected existing installation or data'
 }
 Invoke-TestInstaller $legacy $oldOptions
 $uninstall = "$oldRegistry\Microsoft\Windows\CurrentVersion\Uninstall\Throne"
-if ((Get-ItemProperty -LiteralPath $uninstall).DisplayVersion -ne '0.1.18') { throw 'Legacy registration missing' }
+if ($nsis -and (Get-ItemProperty -LiteralPath $uninstall).DisplayVersion -ne $Previous) { throw 'Legacy registration missing' }
 Test-ProfileDatabase $app $data seed
-Test-AmneThronGui $app $data 'Throne 0.1.18'
-Test-ProfileDatabase $app $data legacy
+Test-AmneThronGui $app $data "$name $Previous"
+if ($nsis) { Test-ProfileDatabase $app $data legacy }
+else { Test-ProfileDatabase $app $data verify }
 $db = Join-Path $data 'config\throne.db'
 $before = (Get-FileHash -LiteralPath $db).Hash
 $installer = Join-Path $root "deployment\installer\ThroneSetup-$Version.exe"
@@ -119,4 +131,4 @@ foreach ($dir in 'rulesets', 'rule-sets') {
 }
 Test-AmneThronGui $app $data "AmneThron $Version"
 Test-ProfileDatabase $app $data verify
-Write-Host "Verified $Phase update from 0.1.18 to $Version"
+Write-Host "Verified $Phase update from $Previous to $Version"

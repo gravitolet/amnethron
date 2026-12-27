@@ -56,8 +56,11 @@ void MainWindow::setupAutoSwitch() {
     connect(ui->checkBox_AutoSwitchAll, &QCheckBox::clicked, this, [this](bool checked) {
         auto group = Configs::dataManager->groupsRepo->CurrentGroup();
         if (!group) return;
-        group->auto_switch_profiles.clear();
-        if (checked) group->auto_switch_profiles = QSet<int>(group->profiles.cbegin(), group->profiles.cend());
+        {
+            QMutexLocker locker(&group->mutex);
+            group->auto_switch_profiles.clear();
+            if (checked) group->auto_switch_profiles = QSet<int>(group->profiles.cbegin(), group->profiles.cend());
+        }
         Configs::dataManager->groupsRepo->Save(group);
         refreshAutoSelection();
         ui->profilesTableView->viewport()->update();
@@ -116,7 +119,7 @@ void MainWindow::refreshAutoSelection() {
     const auto group = Configs::dataManager->groupsRepo->CurrentGroup();
     auto *box = ui->checkBox_AutoSwitchAll;
     const QSignalBlocker blocker(box);
-    const auto count = group ? group->profiles.size() : 0;
+    const auto count = group ? group->Profiles().size() : 0;
     const auto selected = group ? group->AutoSwitchProfiles().size() : 0;
     box->setEnabled(count > 0);
     box->setCheckState(!selected ? Qt::Unchecked : selected == count ? Qt::Checked : Qt::PartiallyChecked);
@@ -197,7 +200,7 @@ void MainWindow::switchServer(int id, bool failed) {
     std::shared_ptr<Configs::Profile> best;
     double score = 0;
     for (const auto &p : db.profilesRepo->GetProfileBatch(group->AutoSwitchProfiles())) {
-        if (!p || p->id == id || p->gid != current->gid || p->is_broken || p->IsUnavailable()
+        if (!p || p->id == id || p->gid != current->gid || p->is_broken || p->IsUnavailable() || p->latency == Configs::kLatencyStalled
             || !p->outbound || p->outbound->invalid || p->type == "direct") continue;
         const auto next = speedScore(*p);
         if (!best || next > score || (score == 0 && p->latency > 0 && (best->latency <= 0 || p->latency < best->latency))) {

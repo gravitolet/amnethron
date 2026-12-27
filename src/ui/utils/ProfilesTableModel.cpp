@@ -33,6 +33,7 @@ namespace {
             case LatencyGrade::Good:        return text.success;
             case LatencyGrade::Fair:        return text.warning;
             case LatencyGrade::Slow:        return text.danger;
+            case LatencyGrade::Stalled:     return text.danger;
         }
         return {};
     }
@@ -64,9 +65,13 @@ bool ProfilesTableModel::setData(const QModelIndex &index, const QVariant &value
     if (role != Qt::CheckStateRole || !index.isValid() || index.column() != ColName) return false;
     const auto id = profileIdAt(index.row());
     const auto group = Configs::dataManager->groupsRepo->CurrentGroup();
-    if (id < 0 || !group || !group->HasProfile(id)) return false;
-    if (value.toInt() == Qt::Checked) group->auto_switch_profiles.insert(id);
-    else group->auto_switch_profiles.remove(id);
+    if (id < 0 || !group) return false;
+    {
+        QMutexLocker locker(&group->mutex);
+        if (!group->profiles.contains(id)) return false;
+        if (value.toInt() == Qt::Checked) group->auto_switch_profiles.insert(id);
+        else group->auto_switch_profiles.remove(id);
+    }
     Configs::dataManager->groupsRepo->Save(group);
     emit dataChanged(index, index, {Qt::CheckStateRole});
     emit autoSwitchSelectionChanged();
@@ -142,7 +147,9 @@ QVariant ProfilesTableModel::data(const QModelIndex &index, int role) const {
     if (!profile) return {};
     if (index.column() == ColName && role == Qt::CheckStateRole) {
         const auto group = Configs::dataManager->groupsRepo->GetGroup(profile->gid);
-        return group && group->auto_switch_profiles.contains(profileId) ? Qt::Checked : Qt::Unchecked;
+        if (!group) return Qt::Unchecked;
+        QMutexLocker locker(&group->mutex);
+        return group->auto_switch_profiles.contains(profileId) ? Qt::Checked : Qt::Unchecked;
     }
     if (index.column() == ColName && role == Qt::ToolTipRole)
         return tr("Include in automatic server selection and periodic speed tests");
@@ -193,6 +200,9 @@ QVariant ProfilesTableModel::data(const QModelIndex &index, int role) const {
         }
         if (index.column() == ColLatency && profile->latency == Configs::kLatencyInconclusive) {
             return tr("The network was down during the test, so it says nothing about this profile.");
+        }
+        if (index.column() == ColLatency && profile->latency == Configs::kLatencyStalled) {
+            return tr("Passes the test, but freezes once data flows.");
         }
         return {};
     }
