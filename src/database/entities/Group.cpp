@@ -151,6 +151,7 @@ namespace Configs
     }
 
     QList<int> Group::AutoSwitchProfiles() const {
+        QMutexLocker locker(&mutex);
         QList<int> selected;
         for (int id : profiles) {
             if (auto_switch_profiles.contains(id)) selected.append(id);
@@ -159,7 +160,13 @@ namespace Configs
     }
 
     QList<int> Group::Profiles() const {
+        QMutexLocker locker(&mutex);
         return profiles;
+    }
+
+    QList<int> Group::Pins() const {
+        QMutexLocker locker(&mutex);
+        return pinned;
     }
 
     namespace {
@@ -183,6 +190,11 @@ namespace Configs
     }
 
     QList<int> Group::DisplayedProfiles() const {
+        QMutexLocker locker(&mutex);
+        return Rows();
+    }
+
+    QList<int> Group::Rows() const {
         const QSet<int> members(profiles.cbegin(), profiles.cend());
         QSet<int> pins;
         QList<int> displayed;
@@ -196,6 +208,12 @@ namespace Configs
             if (!pins.contains(id)) displayed << id;
         }
         return displayed;
+    }
+
+    void Group::SetArrangement(const QList<int> &order) {
+        QMutexLocker locker(&mutex);
+        profiles = orderedMembers(order, profiles);
+        custom_order = profiles;
     }
 
     double bitrateToBps(const QString& str)
@@ -242,6 +260,7 @@ namespace Configs
 
         int latencyForSort(int latency) {
             if (latency == 0 || latency == kLatencyInconclusive) return 100000;
+            if (latency == kLatencyStalled) return 99998;
             if (latency < 0) return 99999;
             return latency;
         }
@@ -503,41 +522,18 @@ namespace Configs
         return false;
     }
 
-    bool Group::AddProfile(int ID)
-    {
-        QMutexLocker locker(&mutex);
-        if (HasProfile(ID))
-        {
-            return false;
-        }
-        profiles.append(ID);
-        auto_switch_profiles.insert(ID);
-        return true;
-    }
-
     bool Group::AddProfileBatch(const QList<int>& IDs) {
         QSet<int> currentProfiles;
+        QMutexLocker locker(&mutex);
         for (const auto& profileID : profiles) {
             currentProfiles.insert(profileID);
         }
-        QMutexLocker locker(&mutex);
         for (auto profileID : IDs) {
             if (!currentProfiles.contains(profileID)) {
                 profiles.append(profileID);
                 auto_switch_profiles.insert(profileID);
             }
         }
-        return true;
-    }
-
-    bool Group::RemoveProfile(int ID)
-    {
-        QMutexLocker locker(&mutex);
-        if (!HasProfile(ID)) return false;
-        profiles.removeAll(ID);
-        pinned.removeAll(ID);
-        auto_switch_profiles.remove(ID);
-        custom_order.removeAll(ID);
         return true;
     }
 
@@ -560,12 +556,8 @@ namespace Configs
         return true;
     }
 
-    bool Group::HasProfile(int ID) const
-    {
-        return profiles.contains(ID);
-    }
-
     int Group::PinnedCount() const {
+        QMutexLocker locker(&mutex);
         const QSet<int> members(profiles.cbegin(), profiles.cend());
         QSet<int> pins;
         for (int id : pinned) {
@@ -575,6 +567,7 @@ namespace Configs
     }
 
     bool Group::IsPinned(int ID) const {
+        QMutexLocker locker(&mutex);
         return pinned.contains(ID);
     }
 
@@ -582,7 +575,7 @@ namespace Configs
         const QSet<int> wanted(IDs.cbegin(), IDs.cend());
         QMutexLocker locker(&mutex);
         bool changed = false;
-        for (int id : DisplayedProfiles()) {
+        for (int id : Rows()) {
             if (!wanted.contains(id) || pinned.contains(id)) continue;
             pinned << id;
             changed = true;
@@ -601,7 +594,7 @@ namespace Configs
 
     int Group::MoveProfile(int from, int target, bool below) {
         QMutexLocker locker(&mutex);
-        const auto displayed = DisplayedProfiles();
+        const auto displayed = Rows();
         const auto count = static_cast<int>(displayed.size());
         if (from < 0 || from >= count || target < 0 || target > count) return -1;
         const QSet<int> pins(pinned.cbegin(), pinned.cend());

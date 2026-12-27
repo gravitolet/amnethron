@@ -92,11 +92,11 @@ namespace Configs {
     }
 
     bool ProfilesRepo::shouldEncryptOutboundJson(int gid) const {
-        auto groupQuery = db.query("SELECT COALESCE(url, '') FROM groups WHERE id = ?", gid);
-        if (!groupQuery || !groupQuery->executeStep()) {
-            return true;
-        }
-        return QString::fromStdString(groupQuery->getColumn(0).getText()).trimmed().isEmpty();
+        bool local = true;
+        db.read("SELECT COALESCE(url, '') FROM groups WHERE id = ?", [&local](SQLite::Statement& row) {
+            local = QString::fromStdString(row.getColumn(0).getString()).trimmed().isEmpty();
+        }, gid);
+        return local;
     }
 
     QString ProfilesRepo::outboundJsonForStorage(int gid, const QString& outboundJson) const {
@@ -121,32 +121,29 @@ namespace Configs {
     void ProfilesRepo::NormalizeLocalProfileStorageEncryption() const {
         QList<std::pair<int, QString>> updates;
         {
-            auto query = db.query(R"(
+            db.read(R"(
                 SELECT p.id, p.gid, COALESCE(g.url, ''), p.outbound_json
                 FROM profiles p
                 LEFT JOIN groups g ON g.id = p.gid
-            )");
-            if (!query) return;
-
-            while (query->executeStep()) {
-                const int profileId = query->getColumn(0).getInt();
-                const bool localProfile = QString::fromStdString(query->getColumn(2).getText()).trimmed().isEmpty();
-                const QString storedOutboundJson = QString::fromStdString(query->getColumn(3).getText());
-                if (storedOutboundJson.isEmpty()) continue;
+            )", [&](SQLite::Statement& row) {
+                const int profileId = row.getColumn(0).getInt();
+                const bool localProfile = QString::fromStdString(row.getColumn(2).getText()).trimmed().isEmpty();
+                const QString storedOutboundJson = QString::fromStdString(row.getColumn(3).getText());
+                if (storedOutboundJson.isEmpty()) return;
 
                 const bool encrypted = isEncryptedOutboundJson(storedOutboundJson);
                 QString normalizedOutboundJson;
                 if (localProfile && !encrypted) {
-                    normalizedOutboundJson = outboundJsonForStorage(query->getColumn(1).getInt(), storedOutboundJson);
+                    normalizedOutboundJson = outboundJsonForStorage(row.getColumn(1).getInt(), storedOutboundJson);
                 } else if (!localProfile && encrypted) {
                     normalizedOutboundJson = outboundJsonFromStorage(storedOutboundJson);
                 } else {
-                    continue;
+                    return;
                 }
 
-                if (normalizedOutboundJson.isEmpty() || normalizedOutboundJson == storedOutboundJson) continue;
+                if (normalizedOutboundJson.isEmpty() || normalizedOutboundJson == storedOutboundJson) return;
                 updates.append({profileId, normalizedOutboundJson});
-            }
+            });
         }
 
         for (const auto& [profileId, normalizedOutboundJson] : updates) {

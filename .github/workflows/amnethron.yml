@@ -220,6 +220,7 @@ jobs:
       fail-fast: false
       matrix:
         scope: [CurrentUser, AllUsers]
+        previous: ['0.1.18', '0.1.19']
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -236,8 +237,8 @@ jobs:
         with:
           name: installer
           path: deployment/installer
-      - name: Upgrade from 0.1.18 and reopen the migrated profiles
+      - name: Upgrade from ${{ matrix.previous }} and reopen the migrated profiles
         shell: pwsh
         run: |
           $version = ./script/bump_version.ps1 -Part Patch -NoWrite
-          ./script/test_windows_runtime.ps1 -Phase ${{ matrix.scope }} -Version $version
+          ./script/test_windows_runtime.ps1 -Phase ${{ matrix.scope }} -Version $version -Previous '${{ matrix.previous }}'

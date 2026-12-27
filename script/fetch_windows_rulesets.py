@@ -2,9 +2,11 @@
 import concurrent.futures
 import io
 import pathlib
+import random
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -19,14 +21,22 @@ presets.mkdir(parents=True, exist_ok=True)
 
 
 def fetch(url):
-    for attempt in range(3):
+    for attempt in range(6):
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
                 return response.read()
-        except OSError:
-            if attempt == 2:
+        except OSError as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
                 raise
-            time.sleep(2 ** attempt)
+            if attempt == 5:
+                raise
+            # A busy backend may reject every request in a burst. Keep retries staggered.
+            delay = 2 ** (attempt + 1) + random.random()
+            if isinstance(exc, urllib.error.HTTPError):
+                after = exc.headers.get("Retry-After", "")
+                if after.isdecimal():
+                    delay = max(delay, min(int(after), 60))
+            time.sleep(delay)
 
 
 def store_rule(name, data):
@@ -63,12 +73,12 @@ def fetch_other(item):
         return True
     except (ValueError, OSError) as exc:
         if name in required:
-            raise
+            raise RuntimeError(f"Required rule {name} unavailable: {exc}") from exc
         print(f"::warning::Optional rule {name} unavailable: {exc}")
         return False
 
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
     count = sum(pool.map(fetch_other, mapping.items()))
 if count < 2000:
     raise ValueError(f"Incomplete catalog ({count} rule sets)")

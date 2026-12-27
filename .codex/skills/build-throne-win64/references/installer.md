@@ -7,7 +7,7 @@ Part of the `build-throne-win64` skill. Level: project.
 For a requested release, push the source to a `release/amnethron-*` branch.
 `.github/workflows/amnethron.yml` builds the next patch version, runs the desktop and
 import checks on an isolated Windows runner, packages with Inno Setup, then tests
-both install scopes against 0.1.18. The test client stays outside the installer.
+both install scopes against 0.1.18 (NSIS) and 0.1.19 (Inno Setup). The test client stays outside the installer.
 Wait for all jobs. Download the `installer` artifact from that exact run, verify
 its ZIP digest, and compare the executable against the SHA-256 in the packaging log.
 Place the verified EXE in `deployment/installer`. Only then update `VERSION.txt`
