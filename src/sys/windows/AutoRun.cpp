@@ -309,7 +309,16 @@ void AutoRun_MigrateIfNeeded() {
     QSettings run("HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", QSettings::NativeFormat);
     const QString name = QFileInfo(QCoreApplication::applicationFilePath()).baseName();
     const QString command = "\"" + QDir::toNativeSeparators(QCoreApplication::applicationFilePath()) + "\" -tray";
-    if (run.value(name).toString() != command) return;
+    if (run.value(name).toString() != command) {
+        // Only on GUI startup. The task refresh also runs on later settings changes.
+        const auto &settings = *Configs::dataManager->settingsRepo;
+        if (!settings.firstRun || settings.flag_many || settings.argv.contains("-appdata") || !Windows_IsInstalled()) return;
+        const TaskRoot tasks;
+        // A disabled task is an explicit choice too.
+        if (SUCCEEDED(tasks.status()) && !tasks.find(userTaskName()) && !tasks.find(legacyTaskName()))
+            AutoRun_SetEnabled(true);
+        return;
+    }
     const TaskRoot root;
     const HRESULT hr = FAILED(root.status()) ? root.status() : root.put(userTaskName(), autoRunTaskXml(autoRunElevated(), "-tray"));
     if (SUCCEEDED(hr)) run.remove(name);

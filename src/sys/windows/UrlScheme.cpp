@@ -35,14 +35,8 @@ static QStringList commandKeys(Association a) {
     return {kClasses + "\\" + kProgId, kClasses + "\\Applications\\" + exeName()};
 }
 
-// The installer records its folder under HKCU or HKLM, depending on the install mode; a zip copy has no entry pointing at itself.
 bool UrlScheme_AutoRegisterByDefault() {
-    const QString appDir = QDir(QApplication::applicationDirPath()).canonicalPath();
-    for (const QString &root : {QStringLiteral("HKEY_CURRENT_USER"), QStringLiteral("HKEY_LOCAL_MACHINE")}) {
-        const QString installPath = QSettings(root + "\\Software\\AmneThron", QSettings::NativeFormat).value("InstallPath").toString();
-        if (!installPath.isEmpty() && QDir(installPath).canonicalPath().compare(appDir, Qt::CaseInsensitive) == 0) return true;
-    }
-    return false;
+    return Windows_IsInstalled();
 }
 
 QString UrlScheme_DesiredState(Association a) {

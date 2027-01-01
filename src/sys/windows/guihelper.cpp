@@ -1,9 +1,11 @@
 
 #include "include/sys/windows/guihelper.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QImage>
 #include <QPixmap>
+#include <QSettings>
 #include <QWidget>
 
 #include <string>
@@ -28,6 +30,16 @@ bool Windows_IsInAdmin() {
     if (isThisAdmin >= 0) return isThisAdmin;
     isThisAdmin = IsUserAnAdmin();
     return isThisAdmin;
+}
+
+bool Windows_IsInstalled() {
+    const QString appDir = QDir(QCoreApplication::applicationDirPath()).canonicalPath();
+    if (appDir.isEmpty()) return false;
+    for (const QString &root : {QStringLiteral("HKEY_CURRENT_USER"), QStringLiteral("HKEY_LOCAL_MACHINE")}) {
+        const QString installPath = QSettings(root + "\\Software\\AmneThron", QSettings::NativeFormat).value("InstallPath").toString();
+        if (!installPath.isEmpty() && QDir(installPath).canonicalPath().compare(appDir, Qt::CaseInsensitive) == 0) return true;
+    }
+    return false;
 }
 
 QString Windows_FinalPath(const QString& path) {

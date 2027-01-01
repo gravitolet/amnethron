@@ -9,6 +9,9 @@ void Windows_QWidget_SetForegroundWindow(QWidget* w);
 
 bool Windows_IsInAdmin();
 
+// This copy is registered by the AmneThron installer for this user or all users.
+bool Windows_IsInstalled();
+
 // The path with links resolved and every name in its on-disk case, as the OS reports a running image; empty on failure.
 QString Windows_FinalPath(const QString& path);
 

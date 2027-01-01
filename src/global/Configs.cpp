@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -31,7 +32,11 @@
 
 namespace Configs {
     void initDB(const std::string& dbPath) {
+        // A missing file and a zero-byte SQLite placeholder both start with no data.
+        // Opening the database fills in missing keys even on upgrades.
+        const bool firstRun = QFileInfo(QString::fromStdString(dbPath)).size() == 0;
         dataManager = new DatabaseManager(dbPath);
+        dataManager->settingsRepo->firstRun = firstRun;
 
         if (dataManager->groupsRepo->GetAllGroupIds().empty()) {
             auto defaultGroup = GroupsRepo::NewGroup();

@@ -42,6 +42,7 @@ namespace Configs {
         quint64 Revision() const { return revision.load(); }
 
         // Runtime state and flags below are never persisted.
+        bool firstRun = false;
         QString core_socket_name = "";
         bool core_running = false;
         bool prepare_exit = false;

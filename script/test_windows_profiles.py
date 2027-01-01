@@ -136,9 +136,45 @@ def check_database(legacy=False):
             assert "direct_dns_strategy" not in saved and "remote_dns_strategy" not in saved
 
 
-def check_dump(out):
-    subprocess.run([app, "-dump-configs", out, "-appdata", data], cwd=app.parent,
+def dump_configs(directory, out):
+    subprocess.run([app, "-dump-configs", out, "-appdata", directory], cwd=app.parent,
                    check=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def check_first_run():
+    # -dump-configs opens the real database offline and requires the file to exist.
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = pathlib.Path(tmp)
+        path = directory / "config/throne.db"
+        path.parent.mkdir()
+        path.touch()
+        dump_configs(directory, directory / "dump")
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            saved = dict(connection.execute("SELECT key,value FROM settings"))
+            assert connection.execute("SELECT COUNT(*) FROM profiles").fetchone() == (0,)
+            assert connection.execute("SELECT COUNT(*) FROM groups WHERE COALESCE(url,'') <> ''").fetchone() == (0,)
+            assert not any(saved.get(key) for key in ("inbound_pass", "remote_api_key", "webdav_pass", "warp_private_key"))
+            active = int(saved["current_route_id"])
+            routes = dict(connection.execute("SELECT id,name FROM route_profiles"))
+            assert routes[active] == saved["active_routing"]
+            edits = {"auto_speedtest_update": "-75", "sub_auto_update": "-90", "direct_dns": "192.0.2.53"}
+            connection.executemany("UPDATE settings SET value=? WHERE key=?", [(v, k) for k, v in edits.items()])
+            connection.execute("UPDATE route_rules SET disabled=1 WHERE route_profile_id=?", (active,))
+            rules_query = "SELECT * FROM route_rules ORDER BY route_profile_id,rule_order"
+            rules = connection.execute(rules_query).fetchall()
+            assert rules
+            connection.commit()
+        dump_configs(directory, directory / "dump")
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            saved = dict(connection.execute("SELECT key,value FROM settings"))
+            assert all(saved.get(k) == v for k, v in edits.items())
+            assert int(saved["current_route_id"]) == active
+            assert dict(connection.execute("SELECT id,name FROM route_profiles")) == routes
+            assert connection.execute(rules_query).fetchall() == rules
+
+
+def check_dump(out):
+    dump_configs(data, out)
     for i in (1, 2):
         document = json.loads((out / f"profile-{i}.json").read_text(encoding="utf-8"))
         assert "error" not in document, document.get("error")
@@ -212,6 +248,8 @@ AllowedIPs = 10.33.0.0/16
     print("GUI reports a connected core, no TUN or system proxy. Imported compressed vpn:// via loopback.")
 
 
+if args.mode == "stage":
+    check_first_run()
 if args.mode in ("stage", "seed"):
     db.parent.mkdir(exist_ok=True, parents=True)
     if db.exists():
